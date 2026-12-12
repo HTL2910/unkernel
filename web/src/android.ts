@@ -139,7 +139,8 @@ import { webPlatform } from "../../js/web/platform.ts";
 import { apkInstall } from "./android-apk.ts";
 import { SAVE_RUNS, cpusBusy, cpusSelect, percpuStatus, saveBlocker, type SaveState } from "./android-cpus.ts";
 import { NoRoom, continuePhone, gpuGl, gpuRefusal, gpuStatus, guestGles, lineageCmdline, saveGpuSnapshot, savePhone, scanoutPainter, type AndroidGpuFacts, type GpuSaveContext, type GpuSaveFacts } from "./android-gpu.ts";
-import { KEY_CAPSLOCK, TouchScreen, WHEEL_PIXELS, keyEvents } from "./android-input.ts";
+import { KEY_CAPSLOCK, TouchScreen, WHEEL_PIXELS, keyEvents, type TouchInput } from "./android-input.ts";
+import { parseSyncMessage, shellEscapeInputText, type SyncEvent } from "./fleet-sync.ts";
 import { nightThenWake, startLookLoop, wakeLookLoop } from "./android-look-loop.ts";
 import { LookPrefetch, lanesFor } from "./android-look-prefetch.ts";
 import { lookRangesFor } from "./android-look-ranges.ts";
@@ -197,6 +198,45 @@ type PresentMode = "active" | "background" | "headless";
 const parsePresent = (v: unknown): PresentMode | null => (v === "active" || v === "background" || v === "headless" ? v : null);
 let fleetPresent: PresentMode | null = parsePresent(q.get("present"));
 let presentVm: WorkerKernel | null = null;
+let syncEmit = false;
+function emitSync(event: SyncEvent) {
+	if (!syncEmit || typeof window === "undefined" || !window.parent || window.parent === window) return;
+	window.parent.postMessage({ type: "wasmdroid:sync-event", source: deviceId ?? "", event }, location.origin);
+}
+function applySyncEvent(event: SyncEvent) {
+	if (event.kind === "touch") {
+		const lift = event.input.kind === "up" || event.input.kind === "cancel";
+		if (touch.saving && !lift) return;
+		touch.input(event.input);
+	} else if (event.kind === "key") {
+		if (touch.saving && event.down) return;
+		inputVm?.evdev?.key(event.code, event.down);
+	} else if (event.kind === "action") {
+		if (event.action === "releaseAll") {
+			touch.input({ kind: "cancel", x: 0, y: 0 });
+			inputVm?.evdev?.releaseAll();
+			return;
+		}
+		if (touch.saving) return;
+		if (event.action === "back") keyTap(KEY_BACK);
+		else if (event.action === "home") keyTap(KEY_HOMEPAGE);
+		else if (event.action === "apps") void inputVm?.exec("input", ["keyevent", "KEYCODE_ALL_APPS"]).catch(() => {});
+	}
+}
+function execSyncCommand(id: string | undefined, text: string | undefined, shell: string | undefined) {
+	const vm = inputVm;
+	const reply = (ok: boolean, stdout: string, stderr: string) => {
+		if (typeof window !== "undefined" && window.parent && window.parent !== window) {
+			window.parent.postMessage({ type: "wasmdroid:sync-exec-result", ...(id ? { id } : {}), source: deviceId ?? "", ok, stdout, stderr }, location.origin);
+		}
+	};
+	if (!vm) return reply(false, "", "machine not ready");
+	const p = text ? vm.exec("input", ["text", shellEscapeInputText(text)]) : vm.exec("sh", ["-c", shell ?? ""]);
+	void p.then(
+		(r) => reply(r.exitCode === 0, r.stdout, r.stderr),
+		(err: unknown) => reply(false, "", (err as Error)?.message ?? String(err)),
+	);
+}
 function applyPresentMode(vm: WorkerKernel | null = presentVm) {
 	const gpu = vm?.gl?.gpu as { setPresentMode?: (m: PresentMode, throttleMs?: number) => void } | undefined;
 	if (!gpu?.setPresentMode) return;
@@ -206,11 +246,18 @@ function applyPresentMode(vm: WorkerKernel | null = presentVm) {
 window.addEventListener("message", (e) => {
 	if (e.origin && e.origin !== location.origin) return;
 	const d = e.data as { type?: unknown; mode?: unknown } | null;
-	if (!d || typeof d !== "object" || d.type !== "wasmdroid:present") return;
-	const mode = parsePresent(d.mode);
-	if (!mode) return;
-	fleetPresent = mode;
-	applyPresentMode();
+	if (d && typeof d === "object" && d.type === "wasmdroid:present") {
+		const mode = parsePresent(d.mode);
+		if (!mode) return;
+		fleetPresent = mode;
+		applyPresentMode();
+		return;
+	}
+	const msg = parseSyncMessage(e.data);
+	if (!msg) return;
+	if (msg.type === "wasmdroid:sync-role") syncEmit = msg.emit;
+	else if (msg.type === "wasmdroid:sync-apply") applySyncEvent(msg.event);
+	else if (msg.type === "wasmdroid:sync-exec") execSyncCommand(msg.id, msg.text, msg.shell);
 });
 document.addEventListener("visibilitychange", () => applyPresentMode());
 /** This page's URL: a restore link's manifest and its files must be on its origin (manifestUrlOf, planOf). */
@@ -2632,8 +2679,11 @@ function inputs(vm: KernelHandle) {
 	};
 	const lift = (e?: PointerEvent) => {
 		if (e && e.pointerId !== active) return;
+		const had = active !== null;
 		active = null;
-		touch.input({ kind: "cancel", x: 0, y: 0 });
+		const ev: TouchInput = { kind: "cancel", x: 0, y: 0 };
+		touch.input(ev);
+		if (had) emitSync({ kind: "touch", input: ev });
 	};
 	canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 	canvas.addEventListener("pointerdown", (e) => {
@@ -2641,20 +2691,31 @@ function inputs(vm: KernelHandle) {
 		if (touch.saving) return;
 		if (e.pointerType === "mouse" && e.button === 2) {
 			startProbe();
-			touch.input({ kind: "context", ...point(e) });
+			const ev: TouchInput = { kind: "context", ...point(e) };
+			touch.input(ev);
+			emitSync({ kind: "touch", input: ev });
 			return;
 		}
 		if (e.button !== 0) return;
 		active = e.pointerId;
 		canvas.setPointerCapture(e.pointerId);
 		startProbe();
-		touch.input({ kind: "down", ...point(e) });
+		const ev: TouchInput = { kind: "down", ...point(e) };
+		touch.input(ev);
+		emitSync({ kind: "touch", input: ev });
 	});
-	canvas.addEventListener("pointermove", (e) => { if (e.pointerId === active) touch.input({ kind: "move", ...point(e) }); });
+	canvas.addEventListener("pointermove", (e) => {
+		if (e.pointerId !== active) return;
+		const ev: TouchInput = { kind: "move", ...point(e) };
+		touch.input(ev);
+		emitSync({ kind: "touch", input: ev });
+	});
 	canvas.addEventListener("pointerup", (e) => {
 		if (e.pointerId !== active) return;
 		active = null;
-		touch.input({ kind: "up", ...point(e) });
+		const ev: TouchInput = { kind: "up", ...point(e) };
+		touch.input(ev);
+		emitSync({ kind: "touch", input: ev });
 	});
 	canvas.addEventListener("pointercancel", lift);
 	canvas.addEventListener("lostpointercapture", lift);
@@ -2665,7 +2726,9 @@ function inputs(vm: KernelHandle) {
 		e.preventDefault();
 		// In pixels: a line (Firefox's mouse wheel, 3 a notch) is a third of a notch, a page the screen's height.
 		const px = e.deltaMode === 1 ? (e.deltaY * WHEEL_PIXELS) / 3 : e.deltaMode === 2 ? e.deltaY * canvas.clientHeight : e.deltaY;
-		touch.input({ kind: "wheel", ...point(e), deltaY: px });
+		const ev: TouchInput = { kind: "wheel", ...point(e), deltaY: px };
+		touch.input(ev);
+		emitSync({ kind: "touch", input: ev });
 	}, { passive: false });
 	const keys = { guestCaps: false }; // Android's Caps Lock as the page set it: off in every saved set
 	const onKey = (down: boolean) => (e: KeyboardEvent) => {
@@ -2675,10 +2738,16 @@ function inputs(vm: KernelHandle) {
 		e.preventDefault();
 		// A key's release still goes while a Save runs: one held at the click is not kept down.
 		if (touch.saving) {
-			if (!down && code !== KEY_CAPSLOCK) vm.evdev?.key(code, false);
+			if (!down && code !== KEY_CAPSLOCK) {
+				vm.evdev?.key(code, false);
+				emitSync({ kind: "key", code, down: false });
+			}
 			return;
 		}
-		for (const [c, d] of keyEvents(code, down, e.getModifierState("CapsLock"), keys)) vm.evdev?.key(c, d);
+		for (const [c, d] of keyEvents(code, down, e.getModifierState("CapsLock"), keys)) {
+			vm.evdev?.key(c, d);
+			emitSync({ kind: "key", code: c, down: d });
+		}
 	};
 	document.addEventListener("keydown", onKey(true));
 	document.addEventListener("keyup", onKey(false));
@@ -2687,14 +2756,15 @@ function inputs(vm: KernelHandle) {
 	const releaseAll = () => {
 		lift();
 		vm.evdev?.releaseAll();
+		emitSync({ kind: "action", action: "releaseAll" });
 	};
 	window.addEventListener("blur", releaseAll);
 	document.addEventListener("visibilitychange", () => {
 		if (document.visibilityState === "hidden") releaseAll();
 	});
-	$("row-back").onclick = () => { if (!touch.saving) keyTap(KEY_BACK); };
-	$("row-home").onclick = () => { if (!touch.saving) keyTap(KEY_HOMEPAGE); };
-	$("row-apps").onclick = () => { if (!touch.saving) void vm.exec("input", ["keyevent", "KEYCODE_ALL_APPS"]).catch(() => {}); };
+	$("row-back").onclick = () => { if (!touch.saving) { keyTap(KEY_BACK); emitSync({ kind: "action", action: "back" }); } };
+	$("row-home").onclick = () => { if (!touch.saving) { keyTap(KEY_HOMEPAGE); emitSync({ kind: "action", action: "home" }); } };
+	$("row-apps").onclick = () => { if (!touch.saving) { void vm.exec("input", ["keyevent", "KEYCODE_ALL_APPS"]).catch(() => {}); emitSync({ kind: "action", action: "apps" }); } };
 	// Off and Stop wait for a save that runs: the machine's end would cut the save short. The terminal's session ends
 	// with the machine at once (machineEnded: no END_SH to wait for), so Off is never held by it.
 	const stop = () => {
