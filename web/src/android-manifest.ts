@@ -168,6 +168,16 @@ export const HEAD_RAW_MAX = 512 * 1048576;
 const TOTAL_MAX = 4 * 1024 ** 3;
 /** The guest memory this page runs (a fresh boot's; a saved phone's must be the same). */
 export const GUEST_MEMORY_MIB = 2048;
+/** Supported guest memory presets in MiB. */
+export const MEMORY_PRESETS_MIB = [1024, 1280, 1536, 2048] as const;
+export type MemoryMiB = (typeof MEMORY_PRESETS_MIB)[number];
+
+/** Parse ?mem= preset in MiB; defaults to GUEST_MEMORY_MIB (2048) if unset or invalid. */
+export function parseMemoryMiB(param?: string | null): number {
+	if (!param || !/^[0-9]+$/.test(param)) return GUEST_MEMORY_MIB;
+	const n = Number(param);
+	return (MEMORY_PRESETS_MIB as readonly number[]).includes(n) ? n : GUEST_MEMORY_MIB;
+}
 /** A saved phone's data disk at most: the disk's size, and its kwsparse image once gunzipped (a continue holds it whole). */
 const DATA_DISK_MAX = 16 * 1024 ** 3;
 export const DATA_RAW_MAX = 1024 ** 3;
@@ -263,6 +273,13 @@ export type Scheme = "dark" | "light";
 export type Disk = { readonly name: string; readonly version: string };
 /** The data disk of every boot and restore (IndexedDB store kwdisk:android-gpu1), new at each fresh boot. */
 export const GPU_DATA = { name: "android", version: "gpu1" } as const;
+export const DEVICE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** Data disk descriptor scoped to `deviceId` when valid, else the default `GPU_DATA`. */
+export function gpuDataFor(deviceId?: string | null): Disk {
+	if (!deviceId || !DEVICE_ID_RE.test(deviceId)) return GPU_DATA;
+	return { name: "android", version: `gpu1-${deviceId}` };
+}
 
 /** What the page restores: the manifest, the URLs of its files (checked: planOf), and the data disk it seeds. */
 export interface Plan { m: Manifest; snapshotUrl: URL; dataUrl: URL; disk: Disk }
@@ -424,8 +441,8 @@ export async function fetchManifest(url: URL, ms = MANIFEST_MS): Promise<{ m: Ma
 }
 
 /** The CPU counts the page runs LineageOS on, smallest first; 4 is the default. A restore needs its snapshot's count. */
-export const CPU_COUNTS = [4, 8] as const;
-export type CpuCount = 4 | 8;
+export const CPU_COUNTS = [2, 4, 8] as const;
+export type CpuCount = 2 | 4 | 8;
 /** localStorage: the visitor's CPU count (cpusChosen's `stored`). */
 export const CPUS_KEY = "kw.android-cpus";
 /** The largest of CPU_COUNTS, and the counts in words ("4 or 8"), for the status line `cpus`. */
@@ -481,7 +498,8 @@ export function cpusChosen(param: string | null, stored: string | null, offered:
 	if (raw === null) return { cpus: 4, why: null };
 	const n = wishCount(raw);
 	if (offered.includes(n as CpuCount)) return { cpus: n as CpuCount, why: null };
-	const cpus = offered.filter((o) => o <= n).reduce<CpuCount>((a, o) => (o > a ? o : a), 4);
+	const below = offered.filter((o) => o <= n);
+	const cpus = below.length ? below.reduce((a, o) => (o > a ? o : a)) : 4;
 	const c = coresOf(cores);
 	const countWhy = (k: CpuCount) => c === undefined ? "this browser does not say how many cores this machine has" :
 		k > c ? `${k} CPUs are more than this machine's ${c} cores` : `no ${k}-CPU snapshot to restore`;

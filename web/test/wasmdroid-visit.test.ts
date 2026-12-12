@@ -39,14 +39,16 @@ const manifest = {
 const PAGE = new URL("https://wasmdroid.dev/");
 const MANIFEST = new URL("https://wasmdroid.dev/lineage/1080/4-dark/manifest.json");
 
-test("resOf: only \"1440\" picks 1440", () => {
+test("resOf: \"720\" and \"1440\" pick themselves, else \"1080\"", () => {
 	assert.equal(resOf(null), "1080");
+	assert.equal(resOf("720"), "720");
 	assert.equal(resOf("1440"), "1440");
 	assert.equal(resOf("1080"), "1080");
 	assert.equal(resOf("4k"), "1080");
 });
 test("RES values", () => {
 	assert.deepEqual(RES, {
+		"720": { width: 720, height: 1280, dpi: 320, set: "/lineage/v6/720/set.json" },
 		"1080": { width: 1080, height: 1920, dpi: 480, set: "/lineage/v6/1080/set.json" },
 		"1440": { width: 1440, height: 2560, dpi: 640, set: "/lineage/v6/1440/set.json" },
 	});

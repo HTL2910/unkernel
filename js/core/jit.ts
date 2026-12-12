@@ -152,6 +152,8 @@ export interface JitHostOptions {
 	retainedNudge?: number;
 	/** Uncollected freed modules at which compiles are refused (default RETAINED_LIMIT; Infinity: never). */
 	retainedLimit?: number;
+	/** Initial ArrayBuffer size allocated to prompt a collection (default 64 MiB). */
+	nudgeBytes?: number;
 	/**
 	 * A secondary CPU's host (cpu.ts): copy the counters here after every
 	 * compile and free (JIT_MIRROR_WORDS, on a SharedArrayBuffer), where
@@ -348,6 +350,7 @@ export class JitHost {
 		if (tracked) this.#fin = new FinalizationRegistry(() => this.#collected());
 		this.#nudgeAt = opts.retainedNudge ?? RETAINED_NUDGE;
 		this.#limit = opts.retainedLimit ?? RETAINED_LIMIT;
+		this.#nudgeBytes = opts.nudgeBytes !== undefined && Number.isFinite(opts.nudgeBytes) && opts.nudgeBytes >= 0 ? Math.floor(opts.nudgeBytes) : NUDGE_BYTES;
 		this.#publish();
 	}
 
@@ -421,7 +424,8 @@ export class JitHost {
 		this.#tail ??= jitTail();
 		this.#wideMul ??= jitWideMul();
 		// Chaining between modules (kwemu.md) unless KW_JIT_CHAIN=0; module format v2 only with KW_JIT_V2=1.
-		const v2 = hostEnv("KW_JIT_V2") === "1", chain = this.#tail && hostEnv("KW_JIT_CHAIN") !== "0";
+		const v2 = ((globalThis as { KW_JIT_V2?: string }).KW_JIT_V2 ?? hostEnv("KW_JIT_V2")) === "1";
+		const chain = this.#tail && hostEnv("KW_JIT_CHAIN") !== "0";
 		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0) |
 			(this.#fma ? CAP_FMA : 0) | (this.#tail ? CAP_TAIL : 0) | (v2 ? CAP_V2 : 0) | (chain ? CAP_CHAIN : 0) | (this.#wideMul ? CAP_WIDE_MUL : 0);
 	}
@@ -525,6 +529,12 @@ export class JitHost {
 		// A module replaced without a free is counted as freed, so this
 		// never goes below 0; max() guards against the order of callbacks.
 		st.retained = Math.max(0, st.freed - st.collected);
+		this.#publish();
+	}
+
+	/** Prompt the engine to collect uncollected freed modules now. */
+	triggerNudge(): void {
+		this.#nudge();
 		this.#publish();
 	}
 

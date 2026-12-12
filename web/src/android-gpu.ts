@@ -50,16 +50,25 @@ export function lineageCmdline(night: Night | null, dpi = 320): string {
 	return night ? `${base} androidboot.kw_look=${night.mode === "yes" ? "dark" : "light"}` : base;
 }
 
+export type ScanoutGpu = Pick<GpuRenderer, "drawFrame"> & {
+	drawFrameBitmap?: (ctx: ImageBitmapRenderingContext, force?: boolean) => boolean | null;
+};
+
 /**
  * The painter of the scanout, called once an animation frame: the renderer's latest present drawn into `ctx`
- * (drawFrame: an ImageBitmap, no readback), forced until one has been drawn. Gives drawFrame's answer: true for a new
- * present drawn (a new picture), false for none, null while no 3D resource is on the scanout (kwfb's frames then, as
- * before Android's first page flip).
+ * (`drawFrameBitmap` when `ctx` is an `ImageBitmapRenderingContext` and the renderer provides it, else `drawFrame`:
+ * an ImageBitmap, no readback), forced until one has been drawn. Gives drawFrame's answer: true for a new present
+ * drawn (a new picture), false for none, null while no 3D resource is on the scanout (kwfb's frames then, as before
+ * Android's first page flip).
  */
-export function scanoutPainter(ctx: CanvasRenderingContext2D): (gpu: Pick<GpuRenderer, "drawFrame"> | undefined) => boolean | null {
+export function scanoutPainter(ctx: CanvasRenderingContext2D | ImageBitmapRenderingContext): (gpu: ScanoutGpu | undefined) => boolean | null {
 	let force = true;
+	const isBitmap = typeof (ctx as ImageBitmapRenderingContext).transferFromImageBitmap === "function";
 	return (gpu) => {
-		const drew = gpu?.drawFrame(ctx, force) ?? null;
+		if (!gpu) return null;
+		const drew = isBitmap && typeof gpu.drawFrameBitmap === "function"
+			? gpu.drawFrameBitmap(ctx as ImageBitmapRenderingContext, force)
+			: gpu.drawFrame(ctx as CanvasRenderingContext2D, force);
 		if (drew) force = false;
 		return drew;
 	};

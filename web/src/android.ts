@@ -143,7 +143,7 @@ import { KEY_CAPSLOCK, TouchScreen, WHEEL_PIXELS, keyEvents } from "./android-in
 import { nightThenWake, startLookLoop, wakeLookLoop } from "./android-look-loop.ts";
 import { LookPrefetch, lanesFor } from "./android-look-prefetch.ts";
 import { lookRangesFor } from "./android-look-ranges.ts";
-import { WakeWait, setScales, wakeTweaks } from "./android-idle.ts";
+import { WakeWait, setScales, setTimezone, wakeTweaks } from "./android-idle.ts";
 import { termSession } from "./android-term.ts";
 import {
 	androidUi, answerReceiveRunning, answerReplace, askCpus, askDeleteSave, askReceiveRunning, askReplace, askShare, onTheme, openMore, pageTheme, setCircle, setDownloadTotal, setHas1440, setKept, setNet, setPhase,
@@ -154,7 +154,7 @@ import { netOfLog, toastFor } from "./android-view.ts";
 import { filesFlow } from "./files-flow.ts";
 import { reducedMotion } from "./hooks.ts";
 import {
-	CPU_COUNTS, CPUS_KEY, GPU_DATA, GUEST_MEMORY_MIB, MiB, NightMode, NotRestored, SCREEN_CHECK_MS, alongside, cpusChosen, cpusOffered, fetchOk, firstLine, lookLine, memoryRefusal, nightOf, notRestored, planOf,
+	CPU_COUNTS, CPUS_KEY, DEVICE_ID_RE, MiB, NightMode, NotRestored, SCREEN_CHECK_MS, alongside, cpusChosen, cpusOffered, fetchOk, firstLine, gpuDataFor, lookLine, memoryRefusal, nightOf, notRestored, parseMemoryMiB, planOf,
 	restoreManifest, restoreTwice, saveBuildMismatch, saveRefusalText, savedCpus, schemeNight, screenCheck, screenFailStatus, screenSample, setNight, sha256Hex, shaMismatch,
 	sizeMismatch, snapshotMismatch, soundOf, startOf, storedCpus, visibleFor, wakeAfterRestore,
 	type CpuCounts, type CpuWish, type GpuManifestPart, type Night, type Plan, type Restore, type SaveManifest, type ScreenSample, type Served,
@@ -186,6 +186,33 @@ import { browserEnv, shareReceive, shareSend, type GetOutcome, type GetState, ty
 let shareSecret: string | null = takeShareSecret(globalThis);
 
 const q = new URLSearchParams(location.search);
+const deviceRaw = q.get("device");
+const deviceId = deviceRaw && DEVICE_ID_RE.test(deviceRaw) ? deviceRaw : null;
+const deviceDisk = gpuDataFor(deviceId);
+const LOCK_KEY = deviceId ? `kwdisk:android-${deviceId}` : "kwdisk:android";
+if (q.get("anim") === "0") (globalThis as { KW_ANIM_SCALE?: string }).KW_ANIM_SCALE = "0";
+if (q.get("jitv2") === "1") (globalThis as { KW_JIT_V2?: string }).KW_JIT_V2 = "1";
+const tzParam = q.get("tz")?.trim() ?? "";
+type PresentMode = "active" | "background" | "headless";
+const parsePresent = (v: unknown): PresentMode | null => (v === "active" || v === "background" || v === "headless" ? v : null);
+let fleetPresent: PresentMode | null = parsePresent(q.get("present"));
+let presentVm: WorkerKernel | null = null;
+function applyPresentMode(vm: WorkerKernel | null = presentVm) {
+	const gpu = vm?.gl?.gpu as { setPresentMode?: (m: PresentMode, throttleMs?: number) => void } | undefined;
+	if (!gpu?.setPresentMode) return;
+	const mode: PresentMode = fleetPresent === "headless" ? "headless" : document.hidden ? "background" : (fleetPresent ?? "active");
+	gpu.setPresentMode(mode);
+}
+window.addEventListener("message", (e) => {
+	if (e.origin && e.origin !== location.origin) return;
+	const d = e.data as { type?: unknown; mode?: unknown } | null;
+	if (!d || typeof d !== "object" || d.type !== "wasmdroid:present") return;
+	const mode = parsePresent(d.mode);
+	if (!mode) return;
+	fleetPresent = mode;
+	applyPresentMode();
+});
+document.addEventListener("visibilitychange", () => applyPresentMode());
 /** This page's URL: a restore link's manifest and its files must be on its origin (manifestUrlOf, planOf). */
 const PAGE = new URL(location.href);
 /** A failure's text, with the daily-limit hint (wasmdroid.ts) when it names a download of the site's Worker. */
@@ -215,6 +242,10 @@ const relayChoice = ((): RelayChoice => {
 const relayAt: RelayAt = { param: wispParam, builtIn: __KW_WISP__, pageHost: location.host, open: TEST_SITE || import.meta.env.DEV, local: LOCAL_RUN };
 const relay = relayFor({ ...relayAt, choice: relayChoice });
 const wispServers = relay.servers;
+if (deviceId && wispParam === null && (LOCAL_RUN || wispServers.length === 0)) {
+	const proto = location.protocol === "https:" ? "wss:" : "ws:";
+	wispServers.splice(0, wispServers.length, `${proto}//${location.host}/wisp/${deviceId}/`);
+}
 uiRelay(relay.use, relayChoice, relayAt);
 // browserNetSpec() of src/net.ts without its fetch() routes, and with no Wisp server of the project's own by default.
 const net: NetSpec | undefined = wispServers.length ? { kind: "net", backend: { kind: "wisp", servers: wispServers } } : undefined;
@@ -228,9 +259,11 @@ const storedRes = (): Res => {
 		return "1080";
 	}
 };
+const resParam = q.get("res");
+const initialRes = (): Res => (resParam === "720" || resParam === "1080" || resParam === "1440" ? resParam : storedRes());
 /** LineageOS's screen (the chosen size's: useScreen at Start), and the machine a fresh boot gets: bootCpus and MEMORY_MIB (a restore gets its snapshot's CPUs and memory). */
 let W: number = RES["1080"].width, H: number = RES["1080"].height, DPI: number = RES["1080"].dpi;
-const MEMORY_MIB = GUEST_MEMORY_MIB;
+const MEMORY_MIB = parseMemoryMiB(q.get("mem"));
 const DEV = import.meta.env.DEV;
 /** The visit's wish for a CPU count (cpusChosen): ?cpus=, else the stored choice, and this machine's cores. */
 const cpuWish: CpuWish = { param: q.get("cpus"), stored: storedCpus(() => localStorage.getItem(CPUS_KEY)), cores: navigator.hardwareConcurrency };
@@ -253,6 +286,7 @@ const page: Record<string, unknown> = { state, marks, facts, taps };
 /** One more entry of the list facts[key]. */
 const record = (key: string, entry: unknown) => ((facts[key] ??= []) as unknown[]).push(entry);
 facts.relay = relayFact(relay.use);
+if (deviceId) facts.device = deviceId;
 if (relay.linkIgnored) status("relay", "the link's ?wisp= is not used: your private relay is chosen in the settings");
 /**
  * A status line set (null: removed), a typed relay's address hidden: `state`, for the page (the top bar, Details:
@@ -547,6 +581,7 @@ function tweak(vm: KernelHandle) {
 		night: () => applyNight(vm),
 		scales: () => setScales(vm).then(say),
 	}));
+	if (tzParam) void setTimezone(vm, tzParam).then((l) => say([l]));
 }
 /** The look service's 20 s loop woken after a night mode the page set (wakeLookLoop): its outcome in the host log. */
 async function lookWake(vm: KernelHandle) {
@@ -745,10 +780,11 @@ async function seedData(p: Plan) {
 	mark("data_downloaded");
 	const bad = shaMismatch("data disk", p.dataUrl, await sha256Hex(bytes), m.data.sha256);
 	if (bad) throw bad;
-	const res = await importDataDisk(bytes, { ...p.disk, size: m.data.diskSize, uid: m.data.uid, gen: m.data.gen, log });
+	const disk = deviceId ? deviceDisk : p.disk;
+	const res = await importDataDisk(bytes, { ...disk, size: m.data.diskSize, uid: m.data.uid, gen: m.data.gen, log });
 	mark("data_seeded");
 	facts.data = { bytes: bytes.length, blocks: res.blocks, uid: res.uid };
-	status("data disk", `kwdisk:${p.disk.name}-${p.disk.version}: ${res.blocks} blocks (${MiB(res.blocks * 4096)} MiB) from ${MiB(bytes.length)} MiB (${secs()} s)`);
+	status("data disk", `kwdisk:${disk.name}-${disk.version}: ${res.blocks} blocks (${MiB(res.blocks * 4096)} MiB) from ${MiB(bytes.length)} MiB (${secs()} s)`);
 }
 
 // The kernel this page serves, checked against the SHA-256 the page was built with (a dev server's bundle rebuilt
@@ -828,7 +864,7 @@ async function create(s: Served, restore?: KernelSnapshot): Promise<WorkerKernel
 		memoryMiB: restore ? restore.memory.byteLength / 1048576 : MEMORY_MIB,
 		vsock: true, cmdline: lineageCmdline(restore ? null : visitorNight(), DPI), restore, transferRestore: true, sound,
 		distro: { kind: "http", url: new URL(s.distro.url, PAGE).href, readOnly: true, prefetch: false, httpCache: false, sha256: s.distro.imageSha256, remap: s.distro.remap ?? undefined, readAhead: s.distro.trace ? false : undefined, ...(distroFront ? { front: distroFront } : {}), ...(distroFront && distroParts.length ? { parts: distroParts } : {}) },
-		disks: [{ kind: "data", template: "bundled", ...GPU_DATA }],
+		disks: [{ kind: "data", template: "bundled", ...deviceDisk }],
 		...(net ? { net } : {}),
 		gpu: true, gl: gpuGl(glUrl!, restore ? true : gpuSnapshots),
 		display: { width: W, height: H, dpi: DPI },
@@ -860,8 +896,8 @@ async function boot(s: Served, instead = ""): Promise<WorkerKernel> {
 	const length = head?.ok ? head.headers.get("content-length") : null;
 	const cut = sizeMismatch("image", distroUrl, length === null ? null : Number(length), s.distro.size);
 	if (cut) throw cut;
-	await resetDataDisk(GPU_DATA);
-	status("stage", `booting: ${bootCpus.cpus} CPUs, ${MEMORY_MIB} MiB, a fresh data disk (kwdisk:${GPU_DATA.name}-${GPU_DATA.version})`);
+	await resetDataDisk(deviceDisk);
+	status("stage", `booting: ${bootCpus.cpus} CPUs, ${MEMORY_MIB} MiB, a fresh data disk (kwdisk:${deviceDisk.name}-${deviceDisk.version})`);
 	return create(s);
 }
 
@@ -904,10 +940,10 @@ async function continueSaved(s: Served, saved: Saved, again = ""): Promise<Worke
 		net: !!net,
 		gpu: () => gpuCheckOf(offeredGpu ??= checkGpuAgainst(glUrl!, m.gpuSaved).catch(() => null), "the saved phone"),
 		seed: async (bytes, d) => {
-			const res = await importDataDisk(bytes, { ...GPU_DATA, size: d.diskSize, uid: d.uid, gen: d.gen, log });
+			const res = await importDataDisk(bytes, { ...deviceDisk, size: d.diskSize, uid: d.uid, gen: d.gen, log });
 			mark("data_seeded");
 			facts.data = { bytes: bytes.length, blocks: res.blocks, uid: res.uid };
-			status("data disk", `kwdisk:${GPU_DATA.name}-${GPU_DATA.version}: ${res.blocks} blocks (${MiB(res.blocks * 4096)} MiB) from the saved phone's ${MiB(bytes.length)} MiB (${secs()} s)`);
+			status("data disk", `kwdisk:${deviceDisk.name}-${deviceDisk.version}: ${res.blocks} blocks (${MiB(res.blocks * 4096)} MiB) from the saved phone's ${MiB(bytes.length)} MiB (${secs()} s)`);
 		},
 		start: (snap) => {
 			mark("continue_unpacked");
@@ -929,15 +965,15 @@ async function oneTab(): Promise<() => void> {
 	for (let tries = 1; ; tries++) {
 		let release = () => {};
 		const held = await new Promise<boolean>((resolve, reject) => {
-			navigator.locks.request("kwdisk:android", { ifAvailable: true }, (l) => {
+			navigator.locks.request(LOCK_KEY, { ifAvailable: true }, (l) => {
 				resolve(!!l);
 				return l ? new Promise<void>((r) => { release = r; }) : undefined;
 			}).catch(reject);
 		}).catch((e: unknown) => {
-			throw new Error(`the one-tab lock (Web Locks, kwdisk:android) was refused: ${firstLine(e)}`, { cause: e });
+			throw new Error(`the one-tab lock (Web Locks, ${LOCK_KEY}) was refused: ${firstLine(e)}`, { cause: e });
 		});
 		if (held) return release;
-		if (tries >= 5) throw new Error("another tab runs Android (its data disk is in use)");
+		if (tries >= 5) throw new Error(`another tab runs Android (${LOCK_KEY} is in use)`);
 		await new Promise((r) => setTimeout(r, 250));
 	}
 }
@@ -1229,7 +1265,7 @@ document.addEventListener("click", (e) => {
 	else if (t?.closest("#receive-nosave")) answerReceiveRunning("nosave");
 	else if (t?.closest("#receive-cancel-ask")) answerReceiveRunning(null);
 });
-setRes(storedRes());
+setRes(initialRes());
 let chosen = androidUi.get().res;
 androidUi.subscribe(() => {
 	const { res } = androidUi.get();
@@ -1750,6 +1786,8 @@ function running(vm: WorkerKernel, s: Served, from: Restored | undefined) {
 	setCircle({ kind: "running" });
 	status("stage", `${booted ? "booting" : "restored"}, running (${vm.stats().cpus} CPUs, ${vm.transport}) at ${secs()} s`);
 	(globalThis as { vm?: KernelHandle }).vm = vm;
+	presentVm = vm;
+	applyPresentMode(vm);
 	prefetchFor(vm, s);
 	facts.display = "scanout";
 	// APK installs, the files portal, the terminal's shell and the night mode need the exec path, which the guest serves

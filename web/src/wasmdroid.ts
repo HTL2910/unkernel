@@ -92,7 +92,7 @@ export function phoneDoor(testSite: boolean, search: URLSearchParams): boolean {
 }
 
 /** The snapshot set a visit restores when the link names none, per screen size (on this site's origin). */
-export const DEFAULT_SET: Record<Res, string> = { "1080": RES["1080"].set, "1440": RES["1440"].set };
+export const DEFAULT_SET: Record<Res, string> = { "720": RES["720"].set, "1080": RES["1080"].set, "1440": RES["1440"].set };
 
 /**
  * How a visit starts: `restore` is ?restore= if given, else nothing for ?fresh=1 (a fresh boot), else the default

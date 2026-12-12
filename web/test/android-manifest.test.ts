@@ -518,17 +518,19 @@ test("a set entry that does not answer gives its other entry within the time lim
 	assert.equal(r.night, "no");
 });
 
-test("cpusOffered: 4 and 8 CPUs as the snapshots and this machine's cores allow, smallest first; 4 always, also where the browser names no core count", () => {
-	assert.deepEqual(CPU_COUNTS, [4, 8]);
+test("cpusOffered: 2, 4 and 8 CPUs as the snapshots and this machine's cores allow, smallest first; 4 always, also where the browser names no core count", () => {
+	assert.deepEqual(CPU_COUNTS, [2, 4, 8]);
 	assert.deepEqual(cpusOffered([4, 8], 18), [4, 8]);
+	assert.deepEqual(cpusOffered([2, 4, 8], 18), [2, 4, 8]);
 	assert.deepEqual(cpusOffered([4, 8], 8), [4, 8], "a count equal to the cores is offered");
 	assert.deepEqual(cpusOffered([4, 8], 6), [4]);
 	assert.deepEqual(cpusOffered([4, 8], 2), [4], "4 also on a machine with fewer cores");
+	assert.deepEqual(cpusOffered([2, 4, 8], 2), [2, 4]);
 	assert.deepEqual(cpusOffered([4], 18), [4], "only the counts that have a snapshot");
 	assert.deepEqual(cpusOffered([4, 8], undefined), [4], "no core count from the browser: 4 only");
 	assert.deepEqual(cpusOffered([16, 8], 18), [4, 8], "sorted, 4 without a snapshot of it, and 16 is no count");
 	assert.deepEqual(cpusOffered([], 18), [4]);
-	assert.deepEqual(cpusOffered([2, 6, 12, 16, 32], 64), [4], "no count but 4 and 8");
+	assert.deepEqual(cpusOffered([6, 12, 16, 32], 64), [4], "no count but 2, 4 and 8");
 	for (const cores of [0, -8, Number.NaN, 7.5, Infinity]) assert.deepEqual(cpusOffered([4, 8], cores), [4], `${cores} cores: not a core count`);
 });
 
@@ -538,15 +540,16 @@ test("cpusChosen: ?cpus= wins, else the stored choice, else 4; a wish not offere
 	assert.deepEqual(cpusChosen("16", "4", [4, 8], 10), { cpus: 8, why: "?cpus=16: this page offers at most 8 CPUs, so 8 CPUs" });
 	assert.deepEqual(cpusChosen("16", null, [4], 6), { cpus: 4, why: "?cpus=16: this page offers at most 8 CPUs; 8 CPUs are more than this machine's 6 cores, so 4 CPUs" });
 	assert.deepEqual(cpusChosen(null, "8", [4, 8], 10), { cpus: 8, why: null });
-	assert.deepEqual(cpusChosen("7", null, [4, 8], 18), { cpus: 4, why: "?cpus=7: this page runs 4 or 8 CPUs, so 4 CPUs" });
-	assert.deepEqual(cpusChosen("abc", null, [4], 18), { cpus: 4, why: "?cpus=abc: this page runs 4 or 8 CPUs, so 4 CPUs" });
+	assert.deepEqual(cpusChosen("7", null, [4, 8], 18), { cpus: 4, why: "?cpus=7: this page runs 2, 4 or 8 CPUs, so 4 CPUs" });
+	assert.deepEqual(cpusChosen("abc", null, [4], 18), { cpus: 4, why: "?cpus=abc: this page runs 2, 4 or 8 CPUs, so 4 CPUs" });
 	// ?cpus= wins over the stored choice, and a count offered is taken as it is.
 	assert.deepEqual(cpusChosen("4", "8", [4, 8], 18), { cpus: 4, why: null });
 	assert.deepEqual(cpusChosen("8", "4", [4, 8], 18), { cpus: 8, why: null });
+	assert.deepEqual(cpusChosen("2", "4", [2, 4, 8], 18), { cpus: 2, why: null });
 	// The stored choice is lowered as ?cpus= is, and its line names it.
 	assert.deepEqual(cpusChosen(null, "16", [4, 8], 10), { cpus: 8, why: "the stored choice \"16\": this page offers at most 8 CPUs, so 8 CPUs" });
 	assert.deepEqual(cpusChosen(null, "8", [4], 6), { cpus: 4, why: "the stored choice \"8\": 8 CPUs are more than this machine's 6 cores, so 4 CPUs" });
-	assert.deepEqual(cpusChosen(null, "abc", [4, 8], 18), { cpus: 4, why: "the stored choice \"abc\": this page runs 4 or 8 CPUs, so 4 CPUs" });
+	assert.deepEqual(cpusChosen(null, "abc", [4, 8], 18), { cpus: 4, why: "the stored choice \"abc\": this page runs 2, 4 or 8 CPUs, so 4 CPUs" });
 	// No core count from the browser: 4 only, and the line says why.
 	assert.deepEqual(cpusChosen("8", null, cpusOffered([4, 8], undefined), undefined),
 		{ cpus: 4, why: "?cpus=8: this browser does not say how many cores this machine has, so 4 CPUs" });
@@ -556,10 +559,10 @@ test("cpusChosen: ?cpus= wins, else the stored choice, else 4; a wish not offere
 	// Nearest below: a number above the counts, between or below them, or no whole number.
 	assert.equal(cpusChosen("12", null, [4, 8], 18).cpus, 8);
 	assert.deepEqual(cpusChosen("32", null, [4, 8], 64), { cpus: 8, why: "?cpus=32: this page offers at most 8 CPUs, so 8 CPUs" });
-	for (const p of ["2", "0", "6", "", "-8", "8.0", " 8", "0x8"]) {
+	for (const p of ["1", "0", "6", "", "-8", "8.0", " 8", "0x8"]) {
 		const c = cpusChosen(p, "8", [4, 8], 18);
 		assert.equal(c.cpus, 4, `?cpus=${p}`);
-		assert.equal(c.why, `?cpus=${p}: this page runs 4 or 8 CPUs, so 4 CPUs`, `?cpus=${p} wins over the stored choice and is named`);
+		assert.equal(c.why, `?cpus=${p}: this page runs 2, 4 or 8 CPUs, so 4 CPUs`, `?cpus=${p} wins over the stored choice and is named`);
 	}
 });
 
@@ -606,11 +609,11 @@ test("snapshotSetOf: a version 2 set names a dark and a light snapshot per CPU c
 	assert.deepEqual(setCounts(snapshotSetOf({ format: SET_FORMAT, dark: null }, SET_AT, PAGE)), []);
 });
 
-test("snapshotSetOf: a version 2 set's counts are 4 and 8, each an object of looks on this site; anything else is refused as the manifest", () => {
+test("snapshotSetOf: a version 2 set's counts are 2, 4 and 8, each an object of looks on this site; anything else is refused as the manifest", () => {
 	const refusedSet = (m: object, message: string) =>
 		assert.throws(() => snapshotSetOf(m, SET_AT, PAGE), (e: unknown) => e instanceof NotRestored && e.kind === "manifest" && e.message === message, JSON.stringify(m));
-	for (const k of ["16", "6", "1", "2", "04", " 4", "4.0", "", "eight"])
-		refusedSet({ format: SET_FORMAT_2, cpus: { 4: { dark: "dark/manifest.json" }, [k]: { dark: "x/manifest.json" } } }, `the snapshot set names ${JSON.stringify(k)} CPUs: this page runs 4 or 8 CPUs`);
+	for (const k of ["16", "6", "1", "3", "04", " 4", "4.0", "", "eight"])
+		refusedSet({ format: SET_FORMAT_2, cpus: { 4: { dark: "dark/manifest.json" }, [k]: { dark: "x/manifest.json" } } }, `the snapshot set names ${JSON.stringify(k)} CPUs: this page runs 2, 4 or 8 CPUs`);
 	for (const cpus of [undefined, null, "4", 4, [{ dark: "dark/manifest.json" }]])
 		refusedSet({ format: SET_FORMAT_2, cpus }, `the snapshot set's cpus is ${JSON.stringify(cpus)}, not an object of CPU counts ({"4": {"dark": URL, "light": URL}, "8": ...})`);
 	for (const v of ["dark-8/manifest.json", null, 8, ["dark-8/manifest.json"]])
@@ -727,16 +730,17 @@ test("a version 2 set whose chosen entry cannot be fetched restores the same cou
 	await assert.rejects(restoreManifest(new URL("/s/one.json", base), page, DARK, { cpus: wish("8", null, 18) }), /^Error: \/s\/gone-8\/manifest\.json: HTTP 404$/);
 });
 
-test("a plain manifest restores on its own count, 4 or 8, as the link names one snapshot; a wish for another gets a line; another count is refused", async (t) => {
-	const base = await serve(t, { "/s/four.json": savedAt(4, "dark"), "/s/eight.json": savedAt(8, "dark"), "/s/sixteen.json": savedAt(16, "dark"), "/s/two.json": savedAt(2, "dark") });
+test("a plain manifest restores on its own count, 2, 4 or 8, as the link names one snapshot; a wish for another gets a line; another count is refused", async (t) => {
+	const base = await serve(t, { "/s/two.json": savedAt(2, "dark"), "/s/four.json": savedAt(4, "dark"), "/s/eight.json": savedAt(8, "dark"), "/s/sixteen.json": savedAt(16, "dark"), "/s/six.json": savedAt(6, "dark") });
 	const page = new URL("/android.html", base);
 	const cases: Array<[string, CpuWish, number, string | null]> = [
+		["two", wish(null, null, 18), 2, null],
 		["four", wish(null, null, 18), 4, null],
 		["four", wish("4", "8", 18), 4, null],
 		["four", wish("8", null, 18), 4, "?cpus=8: no 8-CPU snapshot to restore, so 4 CPUs"],
 		["four", wish("8", null, 2), 4, "?cpus=8: no 8-CPU snapshot to restore, so 4 CPUs"],
 		["four", wish("16", null, 18), 4, "?cpus=16: this page offers at most 8 CPUs; no 8-CPU snapshot to restore, so 4 CPUs"],
-		["four", wish("abc", null, 18), 4, "?cpus=abc: this page runs 4 or 8 CPUs, so 4 CPUs"],
+		["four", wish("abc", null, 18), 4, "?cpus=abc: this page runs 2, 4 or 8 CPUs, so 4 CPUs"],
 		["eight", wish(null, null, 18), 8, null],
 		["eight", wish(null, null, 6), 8, null],
 		["eight", wish(null, "4", 18), 8, "the stored choice \"4\": no 4-CPU snapshot to restore, so 8 CPUs"],
@@ -747,9 +751,9 @@ test("a plain manifest restores on its own count, 4 or 8, as the link names one 
 		assert.deepEqual(r.cpus, { cpus, why, offered: [cpus] }, `${file}: ${JSON.stringify(w)}`);
 		assert.equal(r.set, undefined);
 	}
-	for (const [file, n] of [["sixteen", 16], ["two", 2]] as const)
+	for (const [file, n] of [["sixteen", 16], ["six", 6]] as const)
 		await assert.rejects(restoreManifest(new URL(`/s/${file}.json`, base), page, DARK),
-			(e: unknown) => e instanceof NotRestored && e.kind === "manifest" && e.message === `the snapshot's manifest says ${n} CPUs: this page runs 4 or 8 CPUs`, file);
+			(e: unknown) => e instanceof NotRestored && e.kind === "manifest" && e.message === `the snapshot's manifest says ${n} CPUs: this page runs 2, 4 or 8 CPUs`, file);
 });
 
 test("a manifest of another format is refused for its format before its CPU count, plain or a set's entry", async (t) => {
@@ -836,7 +840,8 @@ test("savedCpus: a saved phone runs on its own count, and the selector offers a 
 	assert.deepEqual(savedCpus(saveManifest({ cpus: 8 }), [4], 4), { cpus: 8, why: "This phone was saved with 8 CPUs. This computer has 4 cores, so it runs slower.", offered: [4, 8] });
 	assert.deepEqual(savedCpus(saveManifest({ cpus: 4 }), [4, 8], 18), { cpus: 4, why: null, offered: [4, 8] });
 	assert.deepEqual(savedCpus(saveManifest({ cpus: 8 }), [4, 8], undefined), { cpus: 8, why: null, offered: [4, 8] });
-	assert.throws(() => savedCpus(saveManifest({ cpus: 2 }), [4], 8), (e: unknown) => e instanceof NotRestored && e.kind === "manifest" && e.message === "the saved phone has 2 CPUs: this page runs 4 or 8 CPUs");
+	assert.deepEqual(savedCpus(saveManifest({ cpus: 2 }), [4], 8), { cpus: 2, why: null, offered: [2, 4] });
+	assert.throws(() => savedCpus(saveManifest({ cpus: 6 }), [4], 8), (e: unknown) => e instanceof NotRestored && e.kind === "manifest" && e.message === "the saved phone has 6 CPUs: this page runs 2, 4 or 8 CPUs");
 });
 
 test("notRestored: every other failure of a restore boots fresh too, with its first line as the reason", () => {

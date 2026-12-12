@@ -7,10 +7,11 @@ import { readDistroHeader } from "../../js/core/block.ts";
 import type { Manifest, Served } from "./android-manifest.ts";
 import type { StoreItem } from "./wasmdroid-store.ts";
 
-export type Res = "1080" | "1440";
+export type Res = "720" | "1080" | "1440";
 
-/** The two screen sizes and the set of snapshots each one is restored from. */
+/** The three screen sizes and the set of snapshots each one is restored from. */
 export const RES: Record<Res, { width: number; height: number; dpi: number; set: string }> = {
+	"720": { width: 720, height: 1280, dpi: 320, set: "/lineage/v6/720/set.json" },
 	"1080": { width: 1080, height: 1920, dpi: 480, set: "/lineage/v6/1080/set.json" },
 	"1440": { width: 1440, height: 2560, dpi: 640, set: "/lineage/v6/1440/set.json" },
 };
@@ -19,8 +20,8 @@ export const RES: Record<Res, { width: number; height: number; dpi: number; set:
 export const resOfDisplay = (d: { width: number; height: number }): Res | null =>
 	(Object.keys(RES) as Res[]).find((r) => RES[r].width === d.width && RES[r].height === d.height) ?? null;
 
-/** The stored choice (localStorage `wasmdroid.res`): 1440 only for "1440". */
-export const resOf = (stored: string | null): Res => (stored === "1440" ? "1440" : "1080");
+/** The stored choice (localStorage `wasmdroid.res`): 720 or 1440 when chosen, else 1080. */
+export const resOf = (stored: string | null): Res => (stored === "720" || stored === "1440" ? stored : "1080");
 
 /** The bytes of an image's restore part [0, prefetch) its distro header names, else 0 (no header, or one of another size). */
 export function frontBytesOf(head: Uint8Array, size: number): number {

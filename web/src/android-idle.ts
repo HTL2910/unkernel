@@ -11,6 +11,7 @@ import { execWithin } from "./android-manifest.ts";
 
 export const ANIMATION_SCALES = ["window_animation_scale", "transition_animation_scale", "animator_duration_scale"] as const;
 export const SCALE_TO = "0.5";
+export const SCALE_INSTANT = "0";
 /** The longest wait for one command (ms). */
 const EXEC_MS = 10000;
 
@@ -29,17 +30,25 @@ async function run(vm: KernelHandle, file: string, args: string[]): Promise<{ ou
 	}
 }
 
-/** The animation scales at 0.5 where the visitor has not chosen one. Resolves to the lines for the host log; never rejects. */
-export async function setScales(vm: KernelHandle): Promise<string[]> {
+/** The animation scales at `targetScale` (default `KW_ANIM_SCALE` or 0.5) where the visitor has not chosen one. Resolves to the lines for the host log; never rejects. */
+export async function setScales(vm: KernelHandle, targetScale = (globalThis as { KW_ANIM_SCALE?: string }).KW_ANIM_SCALE || SCALE_TO): Promise<string[]> {
 	const lines: string[] = [];
 	for (const name of ANIMATION_SCALES) {
 		const got = await run(vm, "settings", ["get", "global", name]);
 		if ("fail" in got) { lines.push(got.fail); continue; }
 		if (!isDefaultScale(got.out)) { lines.push(`${name} is ${got.out.trim()}: kept`); continue; }
-		const put = await run(vm, "settings", ["put", "global", name, SCALE_TO]);
-		lines.push("fail" in put ? put.fail : `${name} set to ${SCALE_TO}`);
+		const put = await run(vm, "settings", ["put", "global", name, targetScale]);
+		lines.push("fail" in put ? put.fail : `${name} set to ${targetScale}`);
 	}
 	return lines;
+}
+
+/** Set Android's timezone property (`persist.sys.timezone`) via execWithin; resolves to a host log line and never rejects. */
+export async function setTimezone(vm: KernelHandle, tz: string): Promise<string> {
+	const clean = tz.trim();
+	if (!clean || !/^[A-Za-z0-9_+\-/]{1,64}$/.test(clean)) return `setprop persist.sys.timezone failed: invalid timezone ${JSON.stringify(tz)}`;
+	const put = await run(vm, "setprop", ["persist.sys.timezone", clean]);
+	return "fail" in put ? put.fail : `timezone set to ${clean}`;
 }
 
 /** A wake's tweaks (android.ts gives the real ones): the look service's start, the night mode, the scales. */

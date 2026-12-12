@@ -1144,6 +1144,9 @@ function setProfile(c: GpuRendererCore): void {
 	if (r) throw new Error(`the renderer refused the capset profile of snapshot sessions: ${r === -16 ? "too late, it gave a capset or made a context already" : r === -22 ? "no such profile" : "error"} (${r})`);
 }
 
+/** How the renderer handles RESOURCE_FLUSH on the scanout. */
+export type PresentMode = "active" | "background" | "headless";
+
 /** The current scanout and its latest frame (GpuRenderer.scanout). */
 export interface GpuScanout {
 	resource: number;
@@ -1217,6 +1220,9 @@ export class GpuRenderer {
 	#scanout: GpuScanout | null = null;
 	#bitmap: ImageBitmap | null = null;
 	#drawn = -1;
+	#presentMode: PresentMode = "active";
+	#throttleMs = 500;
+	#lastPresentAt = -Infinity;
 	/** The fence after the last presented frame: fenced answers wait for it (not strict). */
 	#hold = 0;
 	/** Fences known done although WebGL may not say so yet: those before a readback. */
@@ -1300,6 +1306,21 @@ export class GpuRenderer {
 	/** A GPU snapshot session's renderer (GpuRendererOptions.snapshots). */
 	get snapshots(): boolean {
 		return this.#snapshots;
+	}
+
+	/** Current scanout presentation mode. */
+	get presentMode(): PresentMode {
+		return this.#presentMode;
+	}
+
+	/**
+	 * Set how RESOURCE_FLUSH presents the scanout: "active" on every flush,
+	 * "background" throttled to at most once per `throttleMs` ms, or "headless"
+	 * to skip GPU blit and ImageBitmap work completely while keeping fences signaled.
+	 */
+	setPresentMode(mode: PresentMode, throttleMs = 500): void {
+		if (mode === "active" || mode === "background" || mode === "headless") this.#presentMode = mode;
+		this.#throttleMs = Math.max(0, throttleMs);
 	}
 
 	/** Run a command and answer (after the commands before it). */
@@ -1502,6 +1523,29 @@ export class GpuRenderer {
 		if (!s) return null;
 		if (!this.#bitmap || (!force && this.#drawn === s.seq)) return false;
 		ctx.drawImage(this.#bitmap, 0, 0);
+		this.#drawn = s.seq;
+		return true;
+	}
+
+	/**
+	 * Transfer the scanout's latest frame into an ImageBitmapRenderingContext
+	 * (zero-copy presentation; transfers ImageBitmap ownership to `ctx`).
+	 * True if a frame was transferred, false if there is nothing new (or the
+	 * latest frame's ImageBitmap was already transferred), null if no 3D
+	 * resource is on the scanout.
+	 */
+	drawFrameBitmap(ctx: ImageBitmapRenderingContext, force = false): boolean | null {
+		const s = this.#scanout;
+		if (!s) return null;
+		if (!this.#bitmap || (!force && this.#drawn === s.seq)) return false;
+		const bmp = this.#bitmap;
+		this.#bitmap = null;
+		try {
+			ctx.transferFromImageBitmap(bmp);
+		} catch (e) {
+			bmp.close?.();
+			throw e;
+		}
 		this.#drawn = s.seq;
 		return true;
 	}
@@ -2042,6 +2086,11 @@ export class GpuRenderer {
 	#present(): void {
 		const s = this.#scanout!, c = this.#core!;
 		if (this.#lost) return;
+		if (this.#presentMode === "headless") return;
+		if (this.#presentMode === "background") {
+			const now = performance.now();
+			if (now - this.#lastPresentAt < this.#throttleMs) return;
+		}
 		const canvas = c.gl.canvas as OffscreenCanvas;
 		if (canvas.width !== s.width || canvas.height !== s.height) {
 			canvas.width = s.width;
@@ -2055,6 +2104,7 @@ export class GpuRenderer {
 		this.#hold = c.gpu.fence();
 		this.#bitmap?.close();
 		this.#bitmap = typeof canvas.transferToImageBitmap === "function" ? canvas.transferToImageBitmap() : null;
+		this.#lastPresentAt = performance.now();
 		s.seq++;
 		this.stats.presents++;
 		try { this.onFrame?.(); } catch {}
