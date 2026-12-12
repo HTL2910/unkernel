@@ -139,8 +139,9 @@ import { webPlatform } from "../../js/web/platform.ts";
 import { apkInstall } from "./android-apk.ts";
 import { SAVE_RUNS, cpusBusy, cpusSelect, percpuStatus, saveBlocker, type SaveState } from "./android-cpus.ts";
 import { NoRoom, continuePhone, gpuGl, gpuRefusal, gpuStatus, guestGles, lineageCmdline, saveGpuSnapshot, savePhone, scanoutPainter, type AndroidGpuFacts, type GpuSaveContext, type GpuSaveFacts } from "./android-gpu.ts";
+import { applyAntidetect, auditAntidetect, parseAntidetectProfile, type AntidetectProfile } from "./android-antidetect.ts";
 import { KEY_CAPSLOCK, TouchScreen, WHEEL_PIXELS, keyEvents, type TouchInput } from "./android-input.ts";
-import { isTrustedFleetOrigin, parseSyncMessage, shellEscapeInputText, type SyncEvent } from "./fleet-sync.ts";
+import { isTrustedFleetOrigin, parseSyncMessage, shellEscapeInputText, type FleetSyncMessage, type SyncEvent } from "./fleet-sync.ts";
 import { nightThenWake, startLookLoop, wakeLookLoop } from "./android-look-loop.ts";
 import { LookPrefetch, lanesFor } from "./android-look-prefetch.ts";
 import { lookRangesFor } from "./android-look-ranges.ts";
@@ -199,7 +200,15 @@ const parsePresent = (v: unknown): PresentMode | null => (v === "active" || v ==
 let fleetPresent: PresentMode | null = parsePresent(q.get("present"));
 let presentVm: WorkerKernel | null = null;
 let syncEmit = false;
-let fleetParentOrigin = location.origin;
+let fleetParentOrigin = (() => {
+	try {
+		if (document.referrer) {
+			const refOrigin = new URL(document.referrer).origin;
+			if (isTrustedFleetOrigin(refOrigin, location.origin)) return refOrigin;
+		}
+	} catch {}
+	return location.origin;
+})();
 function emitSync(event: SyncEvent) {
 	if (!syncEmit || typeof window === "undefined" || !window.parent || window.parent === window) return;
 	window.parent.postMessage({ type: "wasmdroid:sync-event", source: deviceId ?? "", event }, fleetParentOrigin);
@@ -238,6 +247,71 @@ function execSyncCommand(id: string | undefined, text: string | undefined, shell
 		(err: unknown) => reply(false, "", (err as Error)?.message ?? String(err)),
 	);
 }
+interface FetchedAntidetect {
+	profile: AntidetectProfile;
+	timezone: string;
+}
+let cachedAntidetect: FetchedAntidetect | null = null;
+let antidetectFetchPromise: Promise<FetchedAntidetect | null> | null = null;
+function canFetchLocalAntidetect(): boolean {
+	return Boolean(deviceId && (LOCAL_RUN || location.protocol === "http:"));
+}
+async function fetchDeviceAntidetect(force = false): Promise<FetchedAntidetect | null> {
+	if (!canFetchLocalAntidetect() || !deviceId) return null;
+	if (!force && antidetectFetchPromise) return antidetectFetchPromise;
+	const p = (async (): Promise<FetchedAntidetect | null> => {
+		try {
+			const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/antidetect`, { cache: "no-store" });
+			if (!res.ok) return null;
+			const data = (await res.json()) as { ok?: unknown; antidetect?: unknown; timezone?: unknown } | null;
+			if (!data || data.ok !== true) return null;
+			const profile = parseAntidetectProfile(data.antidetect);
+			if (!profile) return null;
+			const timezone = typeof data.timezone === "string" ? data.timezone.trim() : "";
+			cachedAntidetect = { profile, timezone };
+			return cachedAntidetect;
+		} catch {
+			return null;
+		}
+	})();
+	antidetectFetchPromise = p;
+	return p;
+}
+if (canFetchLocalAntidetect()) void fetchDeviceAntidetect();
+async function applyAntidetectMessage(msg: Extract<FleetSyncMessage, { type: "wasmdroid:antidetect-apply" }>) {
+	const vm = inputVm;
+	const reply = (ok: boolean, summary: string, audit?: Record<string, string>) => {
+		if (typeof window !== "undefined" && window.parent && window.parent !== window) {
+			window.parent.postMessage(
+				{
+					type: "wasmdroid:antidetect-result",
+					...(msg.id ? { id: msg.id } : {}),
+					source: deviceId ?? "",
+					ok,
+					summary,
+					...(audit ? { audit } : {}),
+				},
+				fleetParentOrigin,
+			);
+		}
+	};
+	if (!vm) return reply(false, "machine not ready");
+	let profile: AntidetectProfile | undefined = msg.antidetect;
+	let fetchedTz = "";
+	if (!profile) {
+		const fetched = await fetchDeviceAntidetect(true);
+		if (!fetched) return reply(false, "antidetect profile unavailable");
+		profile = fetched.profile;
+		fetchedTz = fetched.timezone;
+	} else {
+		cachedAntidetect = { profile, timezone: msg.timezone ?? (cachedAntidetect?.timezone ?? "") };
+	}
+	const tz = msg.timezone ?? (tzParam || fetchedTz || cachedAntidetect?.timezone || undefined);
+	const res = await applyAntidetect(vm, profile, tz);
+	log(`[host] android: antidetect: ${res.summary}`);
+	const auditRes = res.ok ? await auditAntidetect(vm) : null;
+	reply(res.ok, res.summary, auditRes?.ok ? auditRes.audit : res.audit);
+}
 function applyPresentMode(vm: WorkerKernel | null = presentVm) {
 	const gpu = vm?.gl?.gpu as { setPresentMode?: (m: PresentMode, throttleMs?: number) => void } | undefined;
 	if (!gpu?.setPresentMode) return;
@@ -260,6 +334,7 @@ window.addEventListener("message", (e) => {
 	if (msg.type === "wasmdroid:sync-role") syncEmit = msg.emit;
 	else if (msg.type === "wasmdroid:sync-apply") applySyncEvent(msg.event);
 	else if (msg.type === "wasmdroid:sync-exec") execSyncCommand(msg.id, msg.text, msg.shell);
+	else if (msg.type === "wasmdroid:antidetect-apply") void applyAntidetectMessage(msg);
 });
 document.addEventListener("visibilitychange", () => applyPresentMode());
 /** This page's URL: a restore link's manifest and its files must be on its origin (manifestUrlOf, planOf). */
@@ -631,6 +706,13 @@ function tweak(vm: KernelHandle) {
 		scales: () => setScales(vm).then(say),
 	}));
 	if (tzParam) void setTimezone(vm, tzParam).then((l) => say([l]));
+	if (canFetchLocalAntidetect()) {
+		void (cachedAntidetect ? Promise.resolve(cachedAntidetect) : fetchDeviceAntidetect()).then(async (entry) => {
+			if (!entry) return;
+			const r = await applyAntidetect(vm, entry.profile, tzParam || entry.timezone);
+			log(`[host] android: antidetect: ${r.summary}`);
+		});
+	}
 }
 /** The look service's 20 s loop woken after a night mode the page set (wakeLookLoop): its outcome in the host log. */
 async function lookWake(vm: KernelHandle) {

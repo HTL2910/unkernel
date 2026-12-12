@@ -319,6 +319,13 @@ export function snapshotCpuMismatch(saved: KernelSnapshot, cpus: number): string
 
 const diskName = (i: number) => `wd${String.fromCharCode(97 + i)}`;
 
+/** Normalize a device-scoped Android data store (`kwdisk:android-gpu1-<deviceId>`) to its base store name while keeping base identity and uid strict. */
+const normalizeDeviceStoreIdentity = (id: string) =>
+	id.replace(
+		/^(store kwdisk:android-gpu1)-([a-z0-9][a-z0-9_-]{0,31})( android-gpu1)-\2( )/,
+		"$1$3$4",
+	);
+
 /**
  * Why `disks` cannot resume `saved` (a snapshot's disks), or null if they
  * can: the same number of disks, each with the same identity, write
@@ -337,7 +344,7 @@ export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDev
 		} catch (e) {
 			return `disk ${diskName(i)}: ${(e as Error).message}`;
 		}
-		if (now.identity !== s.identity)
+		if (now.identity !== s.identity && normalizeDeviceStoreIdentity(now.identity) !== s.identity)
 			return `disk ${diskName(i)} (${now.name}) is not the disk of the snapshot (${s.name})`;
 		if (now.gen !== s.gen)
 			return `disk ${diskName(i)} (${now.name}) was written after the snapshot (generation ${now.gen}, the snapshot has ${s.gen})`;

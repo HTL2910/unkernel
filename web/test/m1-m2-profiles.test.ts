@@ -8,7 +8,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
+import type { BlockDevice, DiskSnapshotState } from "../../js/core/block.ts";
 import type { KernelHandle } from "../../js/core/instance.ts";
+import { snapshotDiskMismatch } from "../../js/core/snapshot.ts";
 import type { ExecResult } from "../../js/core/tty.ts";
 import { scanoutPainter, type ScanoutGpu } from "../src/android-gpu.ts";
 import { SCALE_INSTANT, SCALE_TO, setScales, setTimezone } from "../src/android-idle.ts";
@@ -193,4 +195,44 @@ test("local/fleet.html exists and wires /api/devices, rotate-ip, 2.5s stagger, a
 	assert.ok(html.includes("strictProxy"));
 	assert.ok(html.includes("snapshots"));
 	assert.ok(html.includes("anim"));
+});
+
+test("snapshotDiskMismatch accepts device-scoped kwdisk:android-gpu1-<id> against base kwdisk:android-gpu1 snapshot", () => {
+	const diskOf = (state: DiskSnapshotState): BlockDevice => ({
+		size: 4096,
+		read() {},
+		write() {},
+		snapshotState: () => state,
+	});
+	const saved: DiskSnapshotState[] = [
+		{ name: "kwdisk:android-gpu1", identity: "store kwdisk:android-gpu1 android-gpu1 size=4294967296 bs=4096 uid=db058891ba5ebd52cffb406ce732a3c7", gen: 1 },
+	];
+	assert.equal(
+		snapshotDiskMismatch(saved, [diskOf({ name: "kwdisk:android-gpu1-phone1", identity: "store kwdisk:android-gpu1-phone1 android-gpu1-phone1 size=4294967296 bs=4096 uid=db058891ba5ebd52cffb406ce732a3c7", gen: 1 })]),
+		null,
+	);
+	assert.equal(
+		snapshotDiskMismatch(saved, [diskOf({ name: "kwdisk:android-gpu1-phone-03", identity: "store kwdisk:android-gpu1-phone-03 android-gpu1-phone-03 size=4294967296 bs=4096 uid=db058891ba5ebd52cffb406ce732a3c7", gen: 1 })]),
+		null,
+	);
+	assert.match(
+		snapshotDiskMismatch(saved, [diskOf({ name: "kwdisk:android-gpu1-phone1", identity: "store kwdisk:android-gpu1-phone1 android-gpu1-phone2 size=4294967296 bs=4096 uid=db058891ba5ebd52cffb406ce732a3c7", gen: 1 })]) ?? "",
+		/is not the disk of the snapshot/,
+	);
+	assert.match(
+		snapshotDiskMismatch(saved, [diskOf({ name: "kwdisk:android-gpu1-phone1", identity: "store kwdisk:android-gpu1-phone1 android-gpu1-phone1 size=4294967296 bs=4096 uid=other", gen: 1 })]) ?? "",
+		/is not the disk of the snapshot/,
+	);
+	assert.match(
+		snapshotDiskMismatch(saved, [diskOf({ name: "kwdisk:android-gpu1-phone1", identity: "store kwdisk:android-gpu1-phone1 android-gpu1-phone1 size=8589934592 bs=4096 uid=db058891ba5ebd52cffb406ce732a3c7", gen: 1 })]) ?? "",
+		/is not the disk of the snapshot/,
+	);
+	assert.match(
+		snapshotDiskMismatch(saved, [diskOf({ name: "kwdisk:android-gpu1-phone1", identity: "store kwdisk:android-gpu1-phone1 android-gpu1-phone1 size=4294967296 bs=4096 uid=db058891ba5ebd52cffb406ce732a3c7", gen: 2 })]) ?? "",
+		/was written after the snapshot/,
+	);
+	assert.match(
+		snapshotDiskMismatch(saved, [diskOf({ name: "kwdisk:other-phone1", identity: "store kwdisk:other-phone1 other-phone1 size=4294967296 bs=4096 uid=db058891ba5ebd52cffb406ce732a3c7", gen: 1 })]) ?? "",
+		/is not the disk of the snapshot/,
+	);
 });

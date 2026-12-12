@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Aditya Salunkhe
 // Normalized input & command sync protocol between the /fleet coordinator and embedded android.ts iframes.
+import { parseAntidetectProfile, type AntidetectProfile } from "./android-antidetect.ts";
 import type { TouchInput } from "./android-input.ts";
 
 export type SyncTouchEvent = { kind: "touch"; input: TouchInput };
@@ -13,7 +14,9 @@ export type FleetSyncMessage =
 	| { type: "wasmdroid:sync-apply"; event: SyncEvent }
 	| { type: "wasmdroid:sync-exec"; id?: string; text?: string; shell?: string }
 	| { type: "wasmdroid:sync-event"; source: string; event: SyncEvent }
-	| { type: "wasmdroid:sync-exec-result"; id?: string; source: string; ok: boolean; stdout: string; stderr: string };
+	| { type: "wasmdroid:sync-exec-result"; id?: string; source: string; ok: boolean; stdout: string; stderr: string }
+	| { type: "wasmdroid:antidetect-apply"; id?: string; antidetect?: AntidetectProfile; timezone?: string }
+	| { type: "wasmdroid:antidetect-result"; id?: string; source: string; ok: boolean; summary: string; audit?: Record<string, string> };
 
 const TOUCH_KINDS = new Set<TouchInput["kind"]>(["down", "move", "up", "cancel", "wheel", "context"]);
 const SYNC_ACTIONS = new Set<SyncActionEvent["action"]>(["back", "home", "apps", "releaseAll"]);
@@ -68,6 +71,49 @@ export function parseSyncMessage(raw: unknown): FleetSyncMessage | null {
 			if (typeof m.source !== "string" || typeof m.ok !== "boolean" || typeof m.stdout !== "string" || typeof m.stderr !== "string") return null;
 			const id = typeof m.id === "string" ? m.id : undefined;
 			return { type: "wasmdroid:sync-exec-result", ...(id ? { id } : {}), source: m.source, ok: m.ok, stdout: m.stdout, stderr: m.stderr };
+		}
+		case "wasmdroid:antidetect-apply": {
+			const id = typeof m.id === "string" && m.id.length > 0 ? m.id : undefined;
+			let antidetect: AntidetectProfile | undefined;
+			if (m.antidetect !== undefined) {
+				const parsed = parseAntidetectProfile(m.antidetect);
+				if (!parsed) return null;
+				antidetect = parsed;
+			}
+			let timezone: string | undefined;
+			if (m.timezone !== undefined) {
+				if (typeof m.timezone !== "string") return null;
+				const trimmed = m.timezone.trim();
+				if (trimmed) timezone = trimmed;
+			}
+			return {
+				type: "wasmdroid:antidetect-apply",
+				...(id ? { id } : {}),
+				...(antidetect ? { antidetect } : {}),
+				...(timezone ? { timezone } : {}),
+			};
+		}
+		case "wasmdroid:antidetect-result": {
+			if (typeof m.source !== "string" || typeof m.ok !== "boolean" || typeof m.summary !== "string") return null;
+			const id = typeof m.id === "string" && m.id.length > 0 ? m.id : undefined;
+			let audit: Record<string, string> | undefined;
+			if (m.audit !== undefined) {
+				if (!m.audit || typeof m.audit !== "object" || Array.isArray(m.audit)) return null;
+				const next: Record<string, string> = {};
+				for (const [k, v] of Object.entries(m.audit as Record<string, unknown>)) {
+					if (typeof v !== "string") return null;
+					next[k] = v;
+				}
+				audit = next;
+			}
+			return {
+				type: "wasmdroid:antidetect-result",
+				...(id ? { id } : {}),
+				source: m.source,
+				ok: m.ok,
+				summary: m.summary,
+				...(audit ? { audit } : {}),
+			};
 		}
 		default:
 			return null;
