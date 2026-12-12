@@ -141,6 +141,7 @@ import { SAVE_RUNS, cpusBusy, cpusSelect, percpuStatus, saveBlocker, type SaveSt
 import { NoRoom, continuePhone, gpuGl, gpuRefusal, gpuStatus, guestGles, lineageCmdline, saveGpuSnapshot, savePhone, scanoutPainter, type AndroidGpuFacts, type GpuSaveContext, type GpuSaveFacts } from "./android-gpu.ts";
 import { applyAntidetect, auditAntidetect, parseAntidetectProfile, type AntidetectProfile } from "./android-antidetect.ts";
 import { KEY_CAPSLOCK, TouchScreen, WHEEL_PIXELS, keyEvents, type TouchInput } from "./android-input.ts";
+import { installStarterApps, type StarterAppsResult } from "./android-starter-apps.ts";
 import { isTrustedFleetOrigin, parseSyncMessage, shellEscapeInputText, type FleetSyncMessage, type SyncEvent } from "./fleet-sync.ts";
 import { nightThenWake, startLookLoop, wakeLookLoop } from "./android-look-loop.ts";
 import { LookPrefetch, lanesFor } from "./android-look-prefetch.ts";
@@ -195,6 +196,7 @@ const LOCK_KEY = deviceId ? `kwdisk:android-${deviceId}` : "kwdisk:android";
 if (q.get("anim") === "0") (globalThis as { KW_ANIM_SCALE?: string }).KW_ANIM_SCALE = "0";
 if (q.get("jitv2") === "1") (globalThis as { KW_JIT_V2?: string }).KW_JIT_V2 = "1";
 const tzParam = q.get("tz")?.trim() ?? "";
+const starterAppsParam = q.get("starterApps") === "1";
 type PresentMode = "active" | "background" | "headless";
 const parsePresent = (v: unknown): PresentMode | null => (v === "active" || v === "background" || v === "headless" ? v : null);
 let fleetPresent: PresentMode | null = parsePresent(q.get("present"));
@@ -312,6 +314,43 @@ async function applyAntidetectMessage(msg: Extract<FleetSyncMessage, { type: "wa
 	const auditRes = res.ok ? await auditAntidetect(vm) : null;
 	reply(res.ok, res.summary, auditRes?.ok ? auditRes.audit : res.audit);
 }
+let starterAppsRunning = false;
+async function runStarterApps(vm: KernelHandle, files?: string[]): Promise<StarterAppsResult> {
+	if (starterAppsRunning) {
+		return { ok: false, summary: "starter apps install already running", installed: [], skipped: [], failed: [] };
+	}
+	starterAppsRunning = true;
+	try {
+		const res = await installStarterApps(vm, { files, log });
+		log(`[host] android: starter-apps: ${res.summary}`);
+		return res;
+	} finally {
+		starterAppsRunning = false;
+	}
+}
+async function installStarterAppsMessage(msg: Extract<FleetSyncMessage, { type: "wasmdroid:starter-apps-install" }>) {
+	const vm = inputVm;
+	const reply = (ok: boolean, summary: string, extra?: Partial<StarterAppsResult>) => {
+		if (typeof window !== "undefined" && window.parent && window.parent !== window) {
+			window.parent.postMessage(
+				{
+					type: "wasmdroid:starter-apps-result",
+					...(msg.id ? { id: msg.id } : {}),
+					source: deviceId ?? "",
+					ok,
+					summary,
+					...(extra?.installed ? { installed: extra.installed } : {}),
+					...(extra?.skipped ? { skipped: extra.skipped } : {}),
+					...(extra?.failed ? { failed: extra.failed } : {}),
+				},
+				fleetParentOrigin,
+			);
+		}
+	};
+	if (!vm) return reply(false, "machine not ready");
+	const res = await runStarterApps(vm, msg.files);
+	reply(res.ok, res.summary, res);
+}
 function applyPresentMode(vm: WorkerKernel | null = presentVm) {
 	const gpu = vm?.gl?.gpu as { setPresentMode?: (m: PresentMode, throttleMs?: number) => void } | undefined;
 	if (!gpu?.setPresentMode) return;
@@ -335,6 +374,7 @@ window.addEventListener("message", (e) => {
 	else if (msg.type === "wasmdroid:sync-apply") applySyncEvent(msg.event);
 	else if (msg.type === "wasmdroid:sync-exec") execSyncCommand(msg.id, msg.text, msg.shell);
 	else if (msg.type === "wasmdroid:antidetect-apply") void applyAntidetectMessage(msg);
+	else if (msg.type === "wasmdroid:starter-apps-install") void installStarterAppsMessage(msg);
 });
 document.addEventListener("visibilitychange", () => applyPresentMode());
 /** This page's URL: a restore link's manifest and its files must be on its origin (manifestUrlOf, planOf). */
@@ -712,6 +752,9 @@ function tweak(vm: KernelHandle) {
 			const r = await applyAntidetect(vm, entry.profile, tzParam || entry.timezone);
 			log(`[host] android: antidetect: ${r.summary}`);
 		});
+	}
+	if (starterAppsParam && (LOCAL_RUN || location.protocol === "http:")) {
+		void runStarterApps(vm);
 	}
 }
 /** The look service's 20 s loop woken after a night mode the page set (wakeLookLoop): its outcome in the host log. */

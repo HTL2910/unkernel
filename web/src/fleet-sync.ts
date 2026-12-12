@@ -16,7 +16,9 @@ export type FleetSyncMessage =
 	| { type: "wasmdroid:sync-event"; source: string; event: SyncEvent }
 	| { type: "wasmdroid:sync-exec-result"; id?: string; source: string; ok: boolean; stdout: string; stderr: string }
 	| { type: "wasmdroid:antidetect-apply"; id?: string; antidetect?: AntidetectProfile; timezone?: string }
-	| { type: "wasmdroid:antidetect-result"; id?: string; source: string; ok: boolean; summary: string; audit?: Record<string, string> };
+	| { type: "wasmdroid:antidetect-result"; id?: string; source: string; ok: boolean; summary: string; audit?: Record<string, string> }
+	| { type: "wasmdroid:starter-apps-install"; id?: string; files?: string[] }
+	| { type: "wasmdroid:starter-apps-result"; id?: string; source: string; ok: boolean; summary: string; installed?: string[]; skipped?: string[]; failed?: string[] };
 
 const TOUCH_KINDS = new Set<TouchInput["kind"]>(["down", "move", "up", "cancel", "wheel", "context"]);
 const SYNC_ACTIONS = new Set<SyncActionEvent["action"]>(["back", "home", "apps", "releaseAll"]);
@@ -113,6 +115,42 @@ export function parseSyncMessage(raw: unknown): FleetSyncMessage | null {
 				ok: m.ok,
 				summary: m.summary,
 				...(audit ? { audit } : {}),
+			};
+		}
+		case "wasmdroid:starter-apps-install": {
+			const id = typeof m.id === "string" && m.id.length > 0 ? m.id : undefined;
+			let files: string[] | undefined;
+			if (m.files !== undefined) {
+				if (!Array.isArray(m.files) || m.files.some((f) => typeof f !== "string" || !f.trim())) return null;
+				files = m.files.map((f) => f.trim());
+			}
+			return {
+				type: "wasmdroid:starter-apps-install",
+				...(id ? { id } : {}),
+				...(files ? { files } : {}),
+			};
+		}
+		case "wasmdroid:starter-apps-result": {
+			if (typeof m.source !== "string" || typeof m.ok !== "boolean" || typeof m.summary !== "string") return null;
+			const id = typeof m.id === "string" && m.id.length > 0 ? m.id : undefined;
+			const strList = (v: unknown): string[] | undefined | null => {
+				if (v === undefined) return undefined;
+				if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) return null;
+				return v as string[];
+			};
+			const installed = strList(m.installed);
+			const skipped = strList(m.skipped);
+			const failed = strList(m.failed);
+			if (installed === null || skipped === null || failed === null) return null;
+			return {
+				type: "wasmdroid:starter-apps-result",
+				...(id ? { id } : {}),
+				source: m.source,
+				ok: m.ok,
+				summary: m.summary,
+				...(installed ? { installed } : {}),
+				...(skipped ? { skipped } : {}),
+				...(failed ? { failed } : {}),
 			};
 		}
 		default:
