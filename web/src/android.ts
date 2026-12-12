@@ -140,7 +140,7 @@ import { apkInstall } from "./android-apk.ts";
 import { SAVE_RUNS, cpusBusy, cpusSelect, percpuStatus, saveBlocker, type SaveState } from "./android-cpus.ts";
 import { NoRoom, continuePhone, gpuGl, gpuRefusal, gpuStatus, guestGles, lineageCmdline, saveGpuSnapshot, savePhone, scanoutPainter, type AndroidGpuFacts, type GpuSaveContext, type GpuSaveFacts } from "./android-gpu.ts";
 import { KEY_CAPSLOCK, TouchScreen, WHEEL_PIXELS, keyEvents, type TouchInput } from "./android-input.ts";
-import { parseSyncMessage, shellEscapeInputText, type SyncEvent } from "./fleet-sync.ts";
+import { isTrustedFleetOrigin, parseSyncMessage, shellEscapeInputText, type SyncEvent } from "./fleet-sync.ts";
 import { nightThenWake, startLookLoop, wakeLookLoop } from "./android-look-loop.ts";
 import { LookPrefetch, lanesFor } from "./android-look-prefetch.ts";
 import { lookRangesFor } from "./android-look-ranges.ts";
@@ -199,9 +199,10 @@ const parsePresent = (v: unknown): PresentMode | null => (v === "active" || v ==
 let fleetPresent: PresentMode | null = parsePresent(q.get("present"));
 let presentVm: WorkerKernel | null = null;
 let syncEmit = false;
+let fleetParentOrigin = location.origin;
 function emitSync(event: SyncEvent) {
 	if (!syncEmit || typeof window === "undefined" || !window.parent || window.parent === window) return;
-	window.parent.postMessage({ type: "wasmdroid:sync-event", source: deviceId ?? "", event }, location.origin);
+	window.parent.postMessage({ type: "wasmdroid:sync-event", source: deviceId ?? "", event }, fleetParentOrigin);
 }
 function applySyncEvent(event: SyncEvent) {
 	if (event.kind === "touch") {
@@ -227,7 +228,7 @@ function execSyncCommand(id: string | undefined, text: string | undefined, shell
 	const vm = inputVm;
 	const reply = (ok: boolean, stdout: string, stderr: string) => {
 		if (typeof window !== "undefined" && window.parent && window.parent !== window) {
-			window.parent.postMessage({ type: "wasmdroid:sync-exec-result", ...(id ? { id } : {}), source: deviceId ?? "", ok, stdout, stderr }, location.origin);
+			window.parent.postMessage({ type: "wasmdroid:sync-exec-result", ...(id ? { id } : {}), source: deviceId ?? "", ok, stdout, stderr }, fleetParentOrigin);
 		}
 	};
 	if (!vm) return reply(false, "", "machine not ready");
@@ -244,7 +245,8 @@ function applyPresentMode(vm: WorkerKernel | null = presentVm) {
 	gpu.setPresentMode(mode);
 }
 window.addEventListener("message", (e) => {
-	if (e.origin && e.origin !== location.origin) return;
+	if (e.origin && !isTrustedFleetOrigin(e.origin, location.origin)) return;
+	if (e.source === window.parent && e.origin) fleetParentOrigin = e.origin;
 	const d = e.data as { type?: unknown; mode?: unknown } | null;
 	if (d && typeof d === "object" && d.type === "wasmdroid:present") {
 		const mode = parsePresent(d.mode);

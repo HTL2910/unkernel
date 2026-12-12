@@ -78,3 +78,19 @@ export function parseSyncMessage(raw: unknown): FleetSyncMessage | null {
 export function shellEscapeInputText(text: string): string {
 	return text.replace(/%/g, "%%").replace(/ /g, "%s");
 }
+
+const LOOPBACK_SUBDOMAIN_RE = /^(?:127\.0\.0\.1|localhost|[a-z0-9][a-z0-9_-]{0,31}\.localhost)$/;
+
+/** True when `origin` matches `pageOrigin` or both are HTTP loopback/subdomain-localhost origins on the same port. */
+export function isTrustedFleetOrigin(origin: string, pageOrigin: string): boolean {
+	if (origin === pageOrigin) return true;
+	try {
+		const a = new URL(origin);
+		const b = new URL(pageOrigin);
+		if (a.protocol !== "http:" || b.protocol !== "http:") return false;
+		if ((a.port || "80") !== (b.port || "80")) return false;
+		return LOOPBACK_SUBDOMAIN_RE.test(a.hostname) && LOOPBACK_SUBDOMAIN_RE.test(b.hostname);
+	} catch {
+		return false;
+	}
+}

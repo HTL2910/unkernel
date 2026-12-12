@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { parseSyncEvent, parseSyncMessage, shellEscapeInputText } from "../src/fleet-sync.ts";
+import { isTrustedFleetOrigin, parseSyncEvent, parseSyncMessage, shellEscapeInputText } from "../src/fleet-sync.ts";
 
 test("parseSyncEvent validates touch, key, and action events and rejects malformed payloads", () => {
 	assert.deepEqual(parseSyncEvent({ kind: "touch", input: { kind: "down", x: 0.25, y: 0.75 } }), {
@@ -51,6 +51,7 @@ test("shellEscapeInputText encodes spaces as %s for Android input text", () => {
 test("android.ts wires fleet-sync messages without breaking existing hooks", () => {
 	const src = readFileSync(new URL("../src/android.ts", import.meta.url), "utf8");
 	for (const token of [
+		"isTrustedFleetOrigin",
 		"parseSyncMessage",
 		"wasmdroid:sync-role",
 		"wasmdroid:sync-apply",
@@ -60,4 +61,16 @@ test("android.ts wires fleet-sync messages without breaking existing hooks", () 
 	]) {
 		assert.ok(src.includes(token), `android.ts missing ${token}`);
 	}
+});
+
+test("isTrustedFleetOrigin allows same-port loopback and *.localhost subdomains only", () => {
+	assert.equal(isTrustedFleetOrigin("http://127.0.0.1:8497", "http://127.0.0.1:8497"), true);
+	assert.equal(isTrustedFleetOrigin("http://127.0.0.1:8497", "http://phone1.localhost:8497"), true);
+	assert.equal(isTrustedFleetOrigin("http://phone-03.localhost:8497", "http://127.0.0.1:8497"), true);
+	assert.equal(isTrustedFleetOrigin("http://localhost:8497", "http://phone2.localhost:8497"), true);
+
+	assert.equal(isTrustedFleetOrigin("http://phone1.localhost:9999", "http://127.0.0.1:8497"), false);
+	assert.equal(isTrustedFleetOrigin("https://phone1.localhost:8497", "http://127.0.0.1:8497"), false);
+	assert.equal(isTrustedFleetOrigin("http://evil-localhost.com:8497", "http://127.0.0.1:8497"), false);
+	assert.equal(isTrustedFleetOrigin("https://example.com", "http://127.0.0.1:8497"), false);
 });
