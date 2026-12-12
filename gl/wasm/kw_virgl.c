@@ -769,22 +769,24 @@ int kw_vgpu_submit(uint32_t ctx, const void *words, uint32_t ndw)
 {
 	// a copy: it must be 4-byte aligned, and the decoder may write it
 	void *buf = malloc((size_t)ndw * 4);
-	struct kw_journal *j;
+	struct kw_journal *j = NULL;
+	bool snap_vm = virgl_renderer_get_vm_id() == 0;
 	int ret;
 
 	if (!buf)
 		return -ENOMEM;
 	memcpy(buf, words, (size_t)ndw * 4);
 	// a snapshot session's journal walks it before the decoder
-	if ((j = kw_snap_journal(ctx)))
+	if (snap_vm && (j = kw_snap_journal(ctx)))
 		kw_journal_submit(j, buf, ndw);
 	ret = virgl_renderer_submit_cmd(buf, ctx ? (int)(ctx + KW_VGPU_CTX_BASE) : 0, (int)ndw);
-	kw_snap_submitted(ctx, ret);
+	if (snap_vm)
+		kw_snap_submitted(ctx, ret);
 	free(buf);
 	return ret;
 }
 
-EMSCRIPTEN_KEEPALIVE int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8_t *data, uint32_t data_len)
+static int vgpu_command_vm(uint32_t vm_id, const uint8_t *cmd, uint32_t len, uint8_t *data, uint32_t data_len)
 {
 	struct vgpu_hdr hdr;
 	const uint8_t *a = cmd + sizeof(hdr);
@@ -822,14 +824,15 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8
 			return VGPU_ERR_INVALID_PARAMETER;
 		ret = init ? virgl_renderer_context_create_with_flags(ctx, init, nlen, name)
 			   : virgl_renderer_context_create(ctx, nlen, name);
-		if (!ret)
+		if (!ret && vm_id == 0)
 			kw_snap_ctx_created(hdr.ctx_id);
 		ret = vgpu_error("context create", hdr.ctx_id, ret, VGPU_ERR_UNSPEC);
 		break;
 	}
 	case VGPU_CTX_DESTROY:
 		virgl_renderer_context_destroy(ctx);
-		kw_snap_ctx_destroyed(hdr.ctx_id);
+		if (vm_id == 0)
+			kw_snap_ctx_destroyed(hdr.ctx_id);
 		break;
 	case VGPU_RESOURCE_CREATE_3D: {
 		// resource_id, target, format, bind, width, height, depth,
@@ -851,7 +854,7 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8
 		if (!args.handle)
 			return VGPU_ERR_INVALID_RESOURCE_ID;
 		ret = virgl_renderer_resource_create(&args, NULL, 0);
-		if (!ret)
+		if (!ret && vm_id == 0)
 			kw_snap_res_created(&args);
 		ret = vgpu_error("resource create", args.handle, ret, VGPU_ERR_UNSPEC);
 		break;
@@ -859,17 +862,20 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8
 	case VGPU_RESOURCE_UNREF:
 		NEED(4);
 		virgl_renderer_resource_unref(rd32(a));
-		kw_snap_res_unref(rd32(a));
+		if (vm_id == 0)
+			kw_snap_res_unref(rd32(a));
 		break;
 	case VGPU_CTX_ATTACH_RESOURCE:
 	case VGPU_CTX_DETACH_RESOURCE:
 		NEED(4);
 		if (hdr.type == VGPU_CTX_ATTACH_RESOURCE) {
 			virgl_renderer_ctx_attach_resource(ctx, rd32(a));
-			kw_snap_attached(hdr.ctx_id, rd32(a));
+			if (vm_id == 0)
+				kw_snap_attached(hdr.ctx_id, rd32(a));
 		} else {
 			virgl_renderer_ctx_detach_resource(ctx, rd32(a));
-			kw_snap_detached(hdr.ctx_id, rd32(a));
+			if (vm_id == 0)
+				kw_snap_detached(hdr.ctx_id, rd32(a));
 		}
 		break;
 	case VGPU_TRANSFER_TO_HOST_3D:
@@ -916,6 +922,21 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8
 #undef NEED
 	stat_time(kind, kind + 1, t);
 	return ret;
+}
+
+EMSCRIPTEN_KEEPALIVE int kw_vgpu_command_vm(uint32_t vm_id, const uint8_t *cmd, uint32_t len, uint8_t *data, uint32_t data_len)
+{
+	int ret;
+
+	virgl_renderer_set_vm_id(vm_id);
+	ret = vgpu_command_vm(vm_id, cmd, len, data, data_len);
+	virgl_renderer_set_vm_id(0);
+	return ret;
+}
+
+EMSCRIPTEN_KEEPALIVE int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8_t *data, uint32_t data_len)
+{
+	return kw_vgpu_command_vm(0, cmd, len, data, data_len);
 }
 
 // The capset ID (1: VIRGL, 2: VIRGL2) as the guest gets it, into OUT (CAP
@@ -1000,11 +1021,17 @@ EMSCRIPTEN_KEEPALIVE uint32_t kw_vgpu_gl_errors(void)
 // buffer), [1] width, [2] height, [3] the virgl format, [4] 1 when row 0 is
 // the top (VIRGL_RESOURCE_Y_0_TOP), [5] 1 when the format has alpha (not an
 // X format such as B8G8R8X8). 0 or -ENOENT.
-EMSCRIPTEN_KEEPALIVE int kw_vgpu_info(uint32_t res, uint32_t *out)
+EMSCRIPTEN_KEEPALIVE int kw_vgpu_info_vm(uint32_t vm_id, uint32_t res, uint32_t *out)
 {
 	struct virgl_renderer_resource_info info;
+	int r;
 
-	if (!initialized || virgl_renderer_resource_get_info((int)res, &info))
+	if (!initialized)
+		return -ENOENT;
+	virgl_renderer_set_vm_id(vm_id);
+	r = virgl_renderer_resource_get_info((int)res, &info);
+	virgl_renderer_set_vm_id(0);
+	if (r)
 		return -ENOENT;
 	out[0] = info.tex_id;
 	out[1] = info.width;
@@ -1014,6 +1041,11 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_info(uint32_t res, uint32_t *out)
 	out[5] = info.virgl_format < VIRGL_FORMAT_MAX_EXTENDED &&
 		 util_format_has_alpha((enum pipe_format)info.virgl_format) ? 1 : 0;
 	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int kw_vgpu_info(uint32_t res, uint32_t *out)
+{
+	return kw_vgpu_info_vm(0, res, out);
 }
 
 // Blit: copy the rectangle (x, y, w, h) of the resource's picture (row 0 at
@@ -1044,13 +1076,19 @@ static int host_gl_errors(const char *what, uint32_t a)
 	return n;
 }
 
-EMSCRIPTEN_KEEPALIVE int kw_vgpu_blit(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t flags)
+EMSCRIPTEN_KEEPALIVE int kw_vgpu_blit_vm(uint32_t vm_id, uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t flags)
 {
 	static GLuint fbo;
 	struct virgl_renderer_resource_info info;
 	GLint sy0, sy1, dy0, dy1;
+	int r;
 
-	if (!initialized || virgl_renderer_resource_get_info((int)res, &info) || !info.tex_id)
+	if (!initialized)
+		return -ENOENT;
+	virgl_renderer_set_vm_id(vm_id);
+	r = virgl_renderer_resource_get_info((int)res, &info);
+	virgl_renderer_set_vm_id(0);
+	if (r || !info.tex_id)
 		return -ENOENT;
 	if (x > info.width || w > info.width - x || y > info.height || h > info.height - y)
 		return -EINVAL;
@@ -1108,26 +1146,46 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_blit(uint32_t res, uint32_t x, uint32_t y, uint
 	return 0;
 }
 
+EMSCRIPTEN_KEEPALIVE int kw_vgpu_blit(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t flags)
+{
+	return kw_vgpu_blit_vm(0, res, x, y, w, h, flags);
+}
+
 // Present the scanout: a blit with alpha 1 (the scanout is opaque whatever
 // its format; the renderer's drawing buffer has alpha, for window images).
+EMSCRIPTEN_KEEPALIVE int kw_vgpu_present_vm(uint32_t vm_id, uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+	return kw_vgpu_blit_vm(vm_id, res, x, y, w, h, KW_VGPU_BLIT_OPAQUE);
+}
+
 EMSCRIPTEN_KEEPALIVE int kw_vgpu_present(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
-	return kw_vgpu_blit(res, x, y, w, h, KW_VGPU_BLIT_OPAQUE);
+	return kw_vgpu_present_vm(0, res, x, y, w, h);
 }
 
 // Read the rectangle of a resource back as the guest would (a
 // TRANSFER_FROM_HOST_3D on context 0): w * h * bytes per pixel into OUT,
 // rows from the top. For screenshots; not on the presentation path.
-EMSCRIPTEN_KEEPALIVE int kw_vgpu_read(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+EMSCRIPTEN_KEEPALIVE int kw_vgpu_read_vm(uint32_t vm_id, uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 		uint32_t bpp, uint8_t *out)
 {
 	struct virgl_box box = { x, y, 0, w, h, 1 };
 	struct iovec iov = { out, (size_t)w * h * bpp };
+	int r;
 
 	if (!initialized)
 		return -ENODEV;
 	vgpu_make_current();
-	return virgl_renderer_transfer_read_iov(res, 0, 0, w * bpp, w * h * bpp, &box, 0, &iov, 1) ? -EIO : 0;
+	virgl_renderer_set_vm_id(vm_id);
+	r = virgl_renderer_transfer_read_iov(res, 0, 0, w * bpp, w * h * bpp, &box, 0, &iov, 1);
+	virgl_renderer_set_vm_id(0);
+	return r ? -EIO : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int kw_vgpu_read(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+		uint32_t bpp, uint8_t *out)
+{
+	return kw_vgpu_read_vm(0, res, x, y, w, h, bpp, out);
 }
 
 // for a save and a restore (kw_snap.h)

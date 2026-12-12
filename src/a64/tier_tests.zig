@@ -792,6 +792,198 @@ fn crossCpuInsideRun() !void {
     try t.expectEqual(@as(u64, 1), m.regs.x[0]);
 }
 
+fn xtlbGen(cpu: *Cpu, va: u64) ?u64 {
+    const vpn = va >> 12;
+    const set = 2 * @as(usize, @intCast(vpn & (cpu.priv.tlb_x.len / 2 - 1)));
+    for (cpu.priv.tlb_x[set..][0..2]) |e| {
+        if (e.tag == vpn and e.gen != 0) return e.gen;
+    }
+    return null;
+}
+
+test "a64 tier: ic_ring invalidates only changed pages when lag <= 32" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const other = try m.newCpu();
+    defer m.freeCpu(other);
+    // Map pages before running either CPU (m.map flushes m.cpu).
+    const pageA: u64 = 0x10000;
+    const pageB: u64 = 0x20000;
+    const pageC: u64 = 0x30000;
+    m.map(pageA, m.frame(), R | W | X);
+    m.map(pageB, m.frame(), R | W | X);
+    m.map(pageC, m.frame(), R | W | X);
+    const put = struct {
+        fn f(mm: *Machine, va: u64, imm: u32) void {
+            const w = [_]u32{ A.addi(0, 0, imm), A.svc };
+            @memcpy(mm.at(va)[0..8], std.mem.sliceAsBytes(&w));
+        }
+    }.f;
+    put(&m, pageA, 1);
+    put(&m, pageB, 2);
+    // other runs `str w1, [x9]; ic ivau, x9; svc` at pageC.
+    const ic_prog = [_]u32{ A.strw(1, 9, 0), A.icivau(9), A.svc };
+    @memcpy(m.at(pageC)[0..12], std.mem.sliceAsBytes(&ic_prog));
+    other.flushAll();
+
+    // Warm pageA and pageB in m.cpu's exec TLB.
+    m.regs.x[0] = 0;
+    m.regs.pc = pageA;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u64, 1), m.regs.x[0]);
+    m.regs.x[0] = 0;
+    m.regs.pc = pageB;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u64, 2), m.regs.x[0]);
+
+    const genA0 = xtlbGen(m.cpu, pageA).?;
+    const genB0 = xtlbGen(m.cpu, pageB).?;
+
+    // other rewrites pageA and issues IC IVAU on pageA (lag = 1).
+    var r2: c.Regs = .{};
+    r2.x[9] = pageA;
+    r2.x[1] = A.addi(0, 0, 7);
+    r2.pc = pageC;
+    other.budget = 100;
+    try expectEv(&m, mach.EV_SYSCALL, tier.run(other, &r2));
+
+    // Running pageB triggers epochCatchUp(lag=1): pageB stays valid, pageA's gen rotates.
+    m.regs.x[0] = 0;
+    m.regs.pc = pageB;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u64, 2), m.regs.x[0]);
+    try t.expectEqual(genB0, xtlbGen(m.cpu, pageB).?);
+    try t.expect(xtlbGen(m.cpu, pageA).? != genA0);
+    try t.expectEqual(@as(u32, 0), m.cpu.priv.smc);
+
+    // pageA runs the new instruction.
+    m.regs.x[0] = 0;
+    m.regs.pc = pageA;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u64, 7), m.regs.x[0]);
+}
+
+test "a64 tier: ic_ring exact lag 32 invalidates only target pages and preserves unrelated pages" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const other = try m.newCpu();
+    defer m.freeCpu(other);
+    const pageA: u64 = 0x10000;
+    const pageB: u64 = 0x20000;
+    m.map(pageA, m.frame(), R | W | X);
+    m.map(pageB, m.frame(), R | W | X);
+    const wA = [_]u32{ A.addi(0, 0, 1), A.svc };
+    const wB = [_]u32{ A.addi(0, 0, 2), A.svc };
+    @memcpy(m.at(pageA)[0..8], std.mem.sliceAsBytes(&wA));
+    @memcpy(m.at(pageB)[0..8], std.mem.sliceAsBytes(&wB));
+    m.code(0x30000, &.{ A.icivau(9), A.svc });
+    other.flushAll();
+
+    m.regs.x[0] = 0;
+    m.regs.pc = pageA;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    m.regs.x[0] = 0;
+    m.regs.pc = pageB;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    const genA0 = xtlbGen(m.cpu, pageA).?;
+    const genB0 = xtlbGen(m.cpu, pageB).?;
+
+    // Rewrite pageA and emit exactly 32 IC IVAU invalidations on other (pageA + 31 unrelated VAs).
+    const wA2 = [_]u32{ A.addi(0, 0, 9), A.svc };
+    @memcpy(m.at(pageA)[0..8], std.mem.sliceAsBytes(&wA2));
+    var r2: c.Regs = .{};
+    for (0..32) |i| {
+        r2.x[9] = if (i == 0) pageA else 0x100000 + @as(u64, i) * 0x1000;
+        r2.pc = 0x30000;
+        other.budget = 100;
+        try expectEv(&m, mach.EV_SYSCALL, tier.run(other, &r2));
+    }
+
+    m.regs.x[0] = 0;
+    m.regs.pc = pageB;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expectEqual(genB0, xtlbGen(m.cpu, pageB).?);
+    try t.expect(xtlbGen(m.cpu, pageA).? != genA0);
+    m.regs.x[0] = 0;
+    m.regs.pc = pageA;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u64, 9), m.regs.x[0]);
+}
+
+test "a64 tier: ic_ring falls back to retireAll when lag > 32" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const other = try m.newCpu();
+    defer m.freeCpu(other);
+    const pageB: u64 = 0x20000;
+    m.map(pageB, m.frame(), R | W | X);
+    const wB = [_]u32{ A.addi(0, 0, 2), A.svc };
+    @memcpy(m.at(pageB)[0..8], std.mem.sliceAsBytes(&wB));
+    m.code(0x30000, &.{ A.icivau(9), A.svc });
+    other.flushAll();
+
+    m.regs.x[0] = 0;
+    m.regs.pc = pageB;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    const genB0 = xtlbGen(m.cpu, pageB).?;
+
+    // 33 IC IVAUs on unrelated VAs overflow the 32-entry ring -> retireAll().
+    var r2: c.Regs = .{};
+    for (0..33) |i| {
+        r2.x[9] = 0x100000 + @as(u64, i) * 0x1000;
+        r2.pc = 0x30000;
+        other.budget = 100;
+        try expectEv(&m, mach.EV_SYSCALL, tier.run(other, &r2));
+    }
+
+    m.regs.x[0] = 0;
+    m.regs.pc = pageB;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expect(xtlbGen(m.cpu, pageB).? != genB0);
+}
+
+test "a64 tier: ic_ring untags TBI addresses for selective invalidation" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const other = try m.newCpu();
+    defer m.freeCpu(other);
+    const pageA: u64 = 0x10000;
+    const pageB: u64 = 0x20000;
+    m.map(pageA, m.frame(), R | W | X);
+    m.map(pageB, m.frame(), R | W | X);
+    const wA = [_]u32{ A.addi(0, 0, 1), A.svc };
+    const wB = [_]u32{ A.addi(0, 0, 2), A.svc };
+    @memcpy(m.at(pageA)[0..8], std.mem.sliceAsBytes(&wA));
+    @memcpy(m.at(pageB)[0..8], std.mem.sliceAsBytes(&wB));
+    m.code(0x30000, &.{ A.icivau(9), A.svc });
+    other.flushAll();
+
+    m.regs.x[0] = 0;
+    m.regs.pc = pageA;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    m.regs.x[0] = 0;
+    m.regs.pc = pageB;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    const genB0 = xtlbGen(m.cpu, pageB).?;
+
+    const wA2 = [_]u32{ A.addi(0, 0, 11), A.svc };
+    @memcpy(m.at(pageA)[0..8], std.mem.sliceAsBytes(&wA2));
+    var r2: c.Regs = .{};
+    r2.x[9] = 0xb400_0000_0001_0000; // tagged pageA
+    r2.pc = 0x30000;
+    other.budget = 100;
+    try expectEv(&m, mach.EV_SYSCALL, tier.run(other, &r2));
+
+    m.regs.x[0] = 0;
+    m.regs.pc = pageB;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expectEqual(genB0, xtlbGen(m.cpu, pageB).?);
+    m.regs.x[0] = 0;
+    m.regs.pc = pageA;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u64, 11), m.regs.x[0]);
+}
+
 // ---- exactness -------------------------------------------------------------------
 
 test "a64 tier: a fault in the middle of a block is precise" {

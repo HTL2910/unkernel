@@ -168,6 +168,18 @@ pub const multi_cpu = c.smp or builtin.is_test;
 /// cores), so that polling it never waits for a neighbour's writer.
 var code_epoch: extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } = .{};
 
+/// 32-entry lock-free ring buffer recording (epoch, va_page) for recent
+/// cross-CPU IC IVAU invalidations so lagging CPUs invalidate only the
+/// modified pages instead of retiring all exec-TLB entries.
+const ic_ring_len = 32;
+const ic_ring_mask = ic_ring_len - 1;
+const IcRingEntry = extern struct { epoch: u64 align(16) = 0, va_page: u64 = 0 };
+var ic_ring: [ic_ring_len]IcRingEntry = @splat(.{});
+
+inline fn untag(va: u64) u64 {
+    return @bitCast(@as(i64, @bitCast(va << 8)) >> 8);
+}
+
 /// A plain load, not an atomic one: every CPU polls this one word at every
 /// block end, and JavaScriptCore runs a wasm atomic load as a
 /// read-modify-write, which made the CPUs take the cache line from each
@@ -197,8 +209,51 @@ inline fn epochCheck(cpu: *Cpu) bool {
     return true;
 }
 noinline fn epochCatchUp(cpu: *Cpu, e: u64) void {
+    const seen = cpu.priv.a64.seen_epoch;
     cpu.priv.a64.seen_epoch = e;
-    cpu.retireAll();
+    const lag = e -% seen;
+    if (lag == 0) return;
+    if (lag > ic_ring_len) {
+        cpu.retireAll();
+        return;
+    }
+    var pages: [ic_ring_len]u64 = undefined;
+    var count: usize = 0;
+    var step: u64 = 1;
+    while (step <= lag) : (step += 1) {
+        const target = seen +% step;
+        if (target == 0) {
+            cpu.retireAll();
+            return;
+        }
+        const slot = &ic_ring[@intCast(target & ic_ring_mask)];
+        const e1 = @atomicLoad(u64, &slot.epoch, .seq_cst);
+        if (e1 != target) {
+            cpu.retireAll();
+            return;
+        }
+        const page = @atomicLoad(u64, &slot.va_page, .seq_cst);
+        const e2 = @atomicLoad(u64, &slot.epoch, .seq_cst);
+        if (e2 != target) {
+            cpu.retireAll();
+            return;
+        }
+        var dup = false;
+        for (pages[0..count]) |p| {
+            if (p == page) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            pages[count] = page;
+            count += 1;
+        }
+    }
+    // Preserve smc so catching up between blocks never ends the next block early.
+    const saved_smc = cpu.priv.smc;
+    for (pages[0..count]) |p| cpu.icInvalidate(p);
+    cpu.priv.smc = saved_smc;
 }
 
 /// No interrupt pending and no code changed by another CPU (the poll at a
@@ -210,12 +265,18 @@ pub inline fn quiet(cpu: *Cpu) bool {
 
 /// IC IVAU of `va` (branch.icIvau, the reference and `generic` ops alike).
 pub fn icIvau(cpu: *Cpu, va: u64) void {
+    const va_page = untag(va) & ~page_mask;
     if (multi_cpu) {
         const old = @atomicRmw(u64, &code_epoch.v, .Add, 1, .seq_cst);
+        const next = old +% 1;
+        const slot = &ic_ring[@intCast(next & ic_ring_mask)];
+        @atomicStore(u64, &slot.epoch, 0, .seq_cst);
+        @atomicStore(u64, &slot.va_page, va_page, .seq_cst);
+        @atomicStore(u64, &slot.epoch, next, .seq_cst);
         // This CPU is current if it was before: it invalidates here.
-        if (old == cpu.priv.a64.seen_epoch) cpu.priv.a64.seen_epoch = old +% 1;
+        if (old == cpu.priv.a64.seen_epoch) cpu.priv.a64.seen_epoch = next;
     }
-    cpu.icInvalidate(va);
+    cpu.icInvalidate(va_page);
 }
 
 // ---- run -----------------------------------------------------------------------

@@ -98,6 +98,8 @@ const double *kw_virgl_stats(void);
 // Run one control command (a copy, header first) with the transfer's
 // packed DATA: 0, or the virtio-gpu response type of the error.
 int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8_t *data, uint32_t data_len);
+// Same, scoped to VM_ID's context/resource namespace (vm_id 0 is the default).
+int kw_vgpu_command_vm(uint32_t vm_id, const uint8_t *cmd, uint32_t len, uint8_t *data, uint32_t data_len);
 // The capsets the device offers before the renderer is up (the SDK's
 // VIRGL_CAPSETS, js/core/gl-gpu.ts, has the same numbers and checks the
 // module's capsets against them): VIRTGPU_DRM_CAPSET_VIRGL (1) and VIRGL2
@@ -122,16 +124,20 @@ uint32_t kw_vgpu_gl_errors(void);
 // A resource's texture, width, height, virgl format, Y_0_TOP and whether
 // the format has alpha (OUT has 6 words); 0 or -ENOENT.
 int kw_vgpu_info(uint32_t res, uint32_t *out);
+int kw_vgpu_info_vm(uint32_t vm_id, uint32_t res, uint32_t *out);
 // Blit a rectangle of a resource (row 0 at the top) to the context's
 // drawing buffer, sized w x h by the caller, top row at the top; colour and
 // alpha as the texture has them, unless these flags say otherwise.
 #define KW_VGPU_BLIT_OPAQUE 1u // alpha 1 (an X format, the scanout)
 #define KW_VGPU_BLIT_FLIP_Y 2u // the picture's top row at the bottom
 int kw_vgpu_blit(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t flags);
+int kw_vgpu_blit_vm(uint32_t vm_id, uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t flags);
 // kw_vgpu_blit() with KW_VGPU_BLIT_OPAQUE: the scanout.
 int kw_vgpu_present(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+int kw_vgpu_present_vm(uint32_t vm_id, uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 // Read a rectangle back (rows from the top, w * bpp bytes each).
 int kw_vgpu_read(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bpp, uint8_t *out);
+int kw_vgpu_read_vm(uint32_t vm_id, uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bpp, uint8_t *out);
 
 // Snapshot sessions (kw_snap.c; .agents/gl.md, Snapshots with live GL
 // state): a session that may be snapshotted while GL programs run gives the

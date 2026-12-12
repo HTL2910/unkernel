@@ -72,7 +72,7 @@ const Block = kwemu.Block;
 pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
 
 /// Table slots (stub functions) owned by kwemu.
-pub const npool = 1024;
+pub const npool = options.jit_pool;
 /// Module emit buffer.
 pub const buf_size = 32 * 1024;
 /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
