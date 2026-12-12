@@ -72,6 +72,13 @@ service kwtty /usr/bin/kwbox tty serve
     group root
     disabled
 
+service kwzram /system/bin/sh /usr/lib/kw-android/zram.sh
+    seclabel u:r:shell:s0
+    user root
+    group root
+    oneshot
+    disabled
+
 # The kernel has no modules (CONFIG_MODULES off): the vendor's module loader aborts. Parsed before the vendor's
 # definition, this one wins (the vendor's is a duplicate). It runs in toolbox, the domain the policy gives toybox
 # commands that init starts (shell may enter only shell_exec).
@@ -109,6 +116,7 @@ on post-fs-data
     # the looks' state, root's alone (/data/local/tmp is the shell uid's)
     mkdir /data/local/tmp/kw 0700 root root
     start kwtty
+    start kwzram
     start unkwatch
     start kwprovision
     trigger nonencrypted

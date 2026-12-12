@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Sat, 12 Dec 2026 04:15:00 +0000
+Subject: [PATCH] wasm: enable zram with lz4 in android.config
+
+Enable swap, zsmalloc, zram, and the lz4 zram backend and crypto
+compressor in arch/wasm/configs/android.config so Android's kwzram
+service can back swap with /dev/block/zram0 under tight memory
+configurations. Non-Android builds (kw_defconfig) stay swap-less.
+
+Signed-off-by: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+---
+ arch/wasm/configs/android.config | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/wasm/configs/android.config b/arch/wasm/configs/android.config
+index 000000000000..000000000001 100644
+--- a/arch/wasm/configs/android.config
++++ b/arch/wasm/configs/android.config
+@@ -98,4 +98,10 @@ CONFIG_KW_ANDROID_IRQ_WORK_RAISE=y
+ # kmalloc_nolock() without NMIs (BPF's socket storage).
+ CONFIG_KW_ANDROID_KMALLOC_NOLOCK=y
+ # ABGR8888 and XBGR8888 framebuffers with virgl (Android's composer).
+ CONFIG_KW_ANDROID_VIRTGPU_ABGR=y
++# zram swap with lz4 compression (kwzram in zz-kw-android.rc).
++CONFIG_SWAP=y
++CONFIG_ZSMALLOC=y
++CONFIG_ZRAM=y
++CONFIG_ZRAM_BACKEND_LZ4=y
++CONFIG_CRYPTO_LZ4=y
+-- 
+2.53.0

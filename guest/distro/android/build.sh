@@ -110,6 +110,8 @@
 #   KW_EROFS_COMPRESS, KW_EROFS_OPTS   as guest/lib/image.sh's (default
 #                           zstd,level=22 and -C131072 -Efragments)
 #   KW_ANDROID_TRACE=1      also write android-trace.erofs (see above)
+#   KW_ANDROID_LITE=1       append low-RAM trims and set ro.config.low_ram=true
+#                           and ro.hwui.texture_cache_size=24 in product build.prop
 #   JOBS=n                  mkfs.erofs's workers (default: nproc)
 set -euo pipefail
 
@@ -182,6 +184,15 @@ ANDROID_TRIM="
 	vendor/lib64/android.hardware.camera.metadata-V1-ndk.so
 	vendor/bin/hw/android.hardware.bluetooth-service.default vendor/etc/init/bluetooth-service-default.rc
 	vendor/etc/vintf/manifest/bluetooth-service-default.xml vendor/lib64/android.hardware.bluetooth-V1-ndk.so"
+# Extra stage paths left out when KW_ANDROID_LITE=1 (low-RAM mode).
+ANDROID_LITE_TRIM="
+	system/priv-app/StatementService
+	system/priv-app/CalendarProvider
+	system/app/BookmarkProvider
+	system/app/HTMLViewer
+	system/priv-app/WallpaperCropper
+	system/priv-app/CallLogBackup
+	system/priv-app/UserDictionaryProvider"
 # The APEXes that keep only part of their payload, one a line: the stage path,
 # then fnmatch patterns on the payload's paths (its links stay). Each keeps
 # $JARS: its manifest, the jars and etc/classpaths (derive_classpath, the
@@ -437,6 +448,14 @@ for d in system/apex system_ext/apex product/apex vendor/apex; do
 	while IFS= read -r c; do capex+=("/$d/$c"); done < "$work/capex.txt"
 done
 echo "capex expanded: ${#capex[@]}"
+if [ "${KW_ANDROID_LITE:-0}" = 1 ] && [ -z "${KW_ANDROID_TRIM+set}" ]; then
+	set -f
+	read -r -a lite_trim <<<"$(echo $ANDROID_LITE_TRIM)"
+	set +f
+	for t in ${lite_trim[@]+"${lite_trim[@]}"}; do
+		[ -e "$S/$t" ] && trim+=("$t")
+	done
+fi
 gone=(system_ext/priv-app/LineageSetupWizard ${trim[@]+"${trim[@]}"})
 roots=()
 kept=()
@@ -636,6 +655,42 @@ EOF
 say "13 cgroups.json"
 python3 -I -c 'import json, sys; p = sys.argv[1]; j = json.load(open(p)); [c.__setitem__("Optional", True) for c in j["Cgroups"]]; open(p, "w").write(json.dumps(j, indent=2) + "\n")' \
 	"$S/system/etc/cgroups.json"
+
+if [ "${KW_ANDROID_LITE:-0}" = 1 ]; then
+	prop=
+	for p in "$S/product/etc/build.prop" "$S/product/build.prop"; do
+		if [ -f "$p" ]; then prop=$p; break; fi
+	done
+	if [ -z "$prop" ]; then
+		prop="$S/product/etc/build.prop"
+		install -d -m 0755 -o 0 -g 0 "$S/product/etc"
+		: > "$prop"
+		chmod 0644 "$prop"
+		python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], "security.selinux", b"u:object_r:system_file:s0\0")' "$prop"
+	fi
+	python3 -I - "$prop" <<'EOF'
+import sys
+p = sys.argv[1]
+want = [("ro.config.low_ram", "true"), ("ro.hwui.texture_cache_size", "24")]
+lines = open(p, encoding="utf-8").read().splitlines()
+seen = set()
+out = []
+for line in lines:
+    k = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else None
+    rep = next((f"{wk}={wv}" for wk, wv in want if wk == k), None)
+    if rep is not None:
+        if k not in seen:
+            out.append(rep)
+            seen.add(k)
+    else:
+        out.append(line)
+for wk, wv in want:
+    if wk not in seen:
+        out.append(f"{wk}={wv}")
+open(p, "w", encoding="utf-8").write("\n".join(out) + "\n")
+EOF
+	echo "lite: configured low_ram and texture_cache_size=24 in /${prop#"$S"/}"
+fi
 
 # 14. The image id, from the root as it is now.
 say "14 image id"
