@@ -61,6 +61,8 @@ const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$/;
 const PROP_RE = /^[A-Za-z0-9._:/+-]{1,160}$/;
 const LABEL_RE = /^[A-Za-z0-9 ._,:/+-]{1,160}$/;
 const RENDERER_RE = /^[A-Za-z0-9 ._,:/+()-]{1,160}$/;
+const CARRIER_RE = /^[A-Za-z0-9 ._,:&/+-]{1,80}$/;
+const DISPLAY_RE = /^[A-Za-z0-9 ._,:/+()-]{1,160}$/;
 
 const STRING_KEYS = [
 	"preset", "fingerprintSeed", "brand", "manufacturer", "model", "device", "product", "board", "hardware",
@@ -161,12 +163,12 @@ function sanitizeProfile(profile: AntidetectProfile): AntidetectProfile {
 		hardware: allow(profile.hardware, PROP_RE),
 		buildFingerprint: allow(profile.buildFingerprint, PROP_RE),
 		buildId: allow(profile.buildId, PROP_RE),
-		buildDisplay: allow(profile.buildDisplay, LABEL_RE),
+		buildDisplay: allow(profile.buildDisplay, DISPLAY_RE),
 		securityPatch: allow(profile.securityPatch, PATCH_RE),
 		glVendor: allow(profile.glVendor, LABEL_RE),
 		glRenderer: allow(profile.glRenderer, RENDERER_RE),
 		locale: allow(profile.locale, LOCALE_RE),
-		carrier: allow(profile.carrier, LABEL_RE),
+		carrier: allow(profile.carrier, CARRIER_RE),
 		mccMnc: allow(profile.mccMnc, DIGITS_RE),
 		countryIso: allow(profile.countryIso, COUNTRY_RE),
 		androidId: allow(profile.androidId, HEX_ID_RE).toLowerCase(),
@@ -210,7 +212,10 @@ export function buildAntidetectScript(profile: AntidetectProfile, timezone?: str
 		putSetting("global", "development_settings_enabled", "0");
 	}
 
-	if (tz) putProp("persist.sys.timezone", tz);
+	if (tz) {
+		putSetting("global", "auto_time_zone", "0");
+		putProp("persist.sys.timezone", tz);
+	}
 	putProp("persist.sys.locale", p.locale);
 	putProp("persist.sys.country", p.countryIso);
 	putProp("net.hostname", p.hostname);
@@ -253,6 +258,7 @@ export function buildAntidetectScript(profile: AntidetectProfile, timezone?: str
 		["ro.system.build.id", p.buildId],
 		["ro.vendor.build.id", p.buildId],
 		["ro.product.build.id", p.buildId],
+		["ro.product.locale", p.locale],
 	];
 	for (const part of ["system", "vendor", "product", "odm", "system_ext"]) {
 		resetProps.push(
@@ -384,13 +390,19 @@ export const ANTIDETECT_AUDIT_CMD = [
 	`printf 'hardware=%s\\n' "$(getprop ro.hardware 2>/dev/null)"`,
 	`printf 'tags=%s\\n' "$(getprop ro.build.tags 2>/dev/null)"`,
 	`printf 'fingerprint=%s\\n' "$(getprop ro.build.fingerprint 2>/dev/null)"`,
+	`printf 'build_display=%s\\n' "$(getprop ro.build.display.id 2>/dev/null)"`,
 	`printf 'timezone=%s\\n' "$(getprop persist.sys.timezone 2>/dev/null)"`,
 	`printf 'locale=%s\\n' "$(getprop persist.sys.locale 2>/dev/null)"`,
 	`printf 'carrier=%s\\n' "$(getprop gsm.sim.operator.alpha 2>/dev/null)"`,
+	`printf 'mcc_mnc=%s\\n' "$(getprop gsm.sim.operator.numeric 2>/dev/null)"`,
+	`printf 'country_iso=%s\\n' "$(getprop gsm.sim.operator.iso-country 2>/dev/null)"`,
 	`printf 'hostname=%s\\n' "$(getprop net.hostname 2>/dev/null)"`,
 	`printf 'preset=%s\\n' "$(getprop persist.sys.antidetect.preset 2>/dev/null)"`,
 	`printf 'imei=%s\\n' "$(getprop persist.sys.antidetect.imei 2>/dev/null)"`,
 	`printf 'adb_enabled=%s\\n' "$(settings get global adb_enabled 2>/dev/null)"`,
+	`printf 'qemu=%s\\n' "$(getprop ro.kernel.qemu 2>/dev/null)"`,
+	`printf 'debuggable=%s\\n' "$(getprop ro.debuggable 2>/dev/null)"`,
+	`dumpsys battery 2>/dev/null | tr -d '\\r' | { set -f; ac=""; usb=""; lvl=""; while IFS=: read -r k v; do set -- $k; k="$*"; set -- $v; v="\${1:-}"; case "$k" in "AC powered") ac="$v" ;; "USB powered") usb="$v" ;; "level") lvl="$v" ;; esac; done; printf 'battery_ac=%s\\nbattery_usb=%s\\nbattery_level=%s\\n' "$ac" "$usb" "$lvl"; }`,
 	`printf 'resetprop=%s\\n' "$(command -v resetprop 2>/dev/null || ([ -x ${RESETPROP_GUEST_PATH} ] && echo ${RESETPROP_GUEST_PATH}) || echo MISSING)"`,
 	`if [ -r /data/local/tmp/antidetect.json ]; then printf 'antidetect_json=%s\\n' "$(tr -d '\\n\\r' </data/local/tmp/antidetect.json 2>/dev/null)"; else printf 'antidetect_json=\\n'; fi`,
 ].join("\n");
@@ -445,7 +457,7 @@ export async function auditAntidetect(vm: KernelHandle): Promise<AntidetectResul
 			return { ok: false, summary: `audit failed (${msg})` };
 		}
 		const audit = parseAuditStdout(r.stdout);
-		const summary = `model=${audit.model || "-"} brand=${audit.brand || "-"} hw=${audit.hardware || "-"} tags=${audit.tags || "-"} resetprop=${audit.resetprop || "-"} aid=${audit.android_id || "-"} tz=${audit.timezone || "-"} loc=${audit.locale || "-"} carrier=${audit.carrier || "-"} host=${audit.hostname || "-"}`;
+		const summary = `model=${audit.model || "-"} brand=${audit.brand || "-"} hw=${audit.hardware || "-"} tags=${audit.tags || "-"} resetprop=${audit.resetprop || "-"} aid=${audit.android_id || "-"} tz=${audit.timezone || "-"} loc=${audit.locale || "-"} carrier=${audit.carrier || "-"} host=${audit.hostname || "-"} display=${audit.build_display || "-"} mcc=${audit.mcc_mnc || "-"}`;
 		return { ok: true, summary, audit };
 	} catch (e) {
 		return { ok: false, summary: `audit failed: ${(e as Error)?.message ?? e}` };

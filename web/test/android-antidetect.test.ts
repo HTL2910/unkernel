@@ -160,7 +160,45 @@ test("buildAntidetectScript rejects unsafe shell metacharacters with no command 
 		assert.equal(script.includes(forbidden), false, `unexpected injected substring: ${forbidden}`);
 	}
 	assert.equal(script.includes("persist.sys.timezone"), false);
+	assert.equal(script.includes("auto_time_zone"), false);
 	assert.ok(script.includes("setprop gsm.sim.state 'READY' || true"));
+});
+
+test("buildAntidetectScript preserves safe carrier ampersands and display parentheses while blocking injection", () => {
+	const oneplus = sampleProfile({
+		preset: "oneplus-12",
+		carrier: "AT&T",
+		buildDisplay: "CPH2583_15.0.0.406(EX01)",
+		model: "CPH2583",
+	});
+	const script = buildAntidetectScript(oneplus, "America/New_York");
+	assert.ok(script.includes("setprop gsm.sim.operator.alpha 'AT&T' || true"));
+	assert.ok(script.includes("setprop gsm.operator.alpha 'AT&T' || true"));
+	assert.ok(script.includes('"$RP" -n ro.build.display.id \'CPH2583_15.0.0.406(EX01)\''));
+	assert.ok(script.includes("settings put global auto_time_zone '0' || true"));
+	assert.ok(script.includes('"$RP" -n ro.product.locale \'en-US\''));
+
+	// Empty timezone must not emit auto_time_zone or persist.sys.timezone
+	const noTzScript = buildAntidetectScript(oneplus, "");
+	assert.equal(noTzScript.includes("auto_time_zone"), false);
+	assert.equal(noTzScript.includes("persist.sys.timezone"), false);
+
+	// Injection payloads must still be dropped cleanly
+	const poisoned = sampleProfile({
+		brand: "google&id",
+		carrier: "AT&T; reboot",
+		buildDisplay: "A$(id)",
+	});
+	const safeScript = buildAntidetectScript(poisoned, "America/Chicago");
+	assert.equal(safeScript.includes("google&id"), false);
+	assert.equal(safeScript.includes("reboot"), false);
+	assert.equal(safeScript.includes("$(id)"), false);
+});
+
+test("ANTIDETECT_AUDIT_CMD checks build_display, mcc_mnc, country_iso, qemu, debuggable, and battery", () => {
+	for (const key of ["build_display=", "mcc_mnc=", "country_iso=", "qemu=", "debuggable=", "battery_ac=", "battery_usb=", "battery_level="]) {
+		assert.ok(ANTIDETECT_AUDIT_CMD.includes(key), `ANTIDETECT_AUDIT_CMD missing ${key}`);
+	}
 });
 
 test("applyAntidetect and auditAntidetect wrap execWithin and never reject", async () => {
@@ -190,6 +228,47 @@ test("applyAntidetect and auditAntidetect wrap execWithin and never reject", asy
 	assert.equal(resAudit.audit?.model, "Pixel 9 Pro");
 	assert.equal(resAudit.audit?.android_id, "0123456789abcdef");
 	assert.equal(resAudit.audit?.timezone, "America/New_York");
+	assert.match(resAudit.summary, /display=- mcc=-/);
+
+	const fullAuditVm = fakeVm((_file, args) => {
+		if (args[1] === ANTIDETECT_AUDIT_CMD) {
+			return {
+				exitCode: 0,
+				stdout: [
+					"android_id=0123456789abcdef",
+					"model=CPH2583",
+					"brand=OnePlus",
+					"hardware=qcom",
+					"tags=release-keys",
+					"build_display=CPH2583_15.0.0.406(EX01)",
+					"timezone=America/New_York",
+					"locale=en-US",
+					"carrier=AT&T",
+					"mcc_mnc=310410",
+					"country_iso=us",
+					"hostname=oneplus-12-a1b2",
+					"qemu=0",
+					"debuggable=0",
+					"battery_ac=false",
+					"battery_usb=false",
+					"battery_level=82",
+					"resetprop=/data/local/tmp/resetprop",
+				].join("\n"),
+			};
+		}
+		return { exitCode: 0 };
+	});
+	const resFullAudit = await auditAntidetect(fullAuditVm.vm);
+	assert.equal(resFullAudit.ok, true);
+	assert.equal(resFullAudit.audit?.build_display, "CPH2583_15.0.0.406(EX01)");
+	assert.equal(resFullAudit.audit?.mcc_mnc, "310410");
+	assert.equal(resFullAudit.audit?.country_iso, "us");
+	assert.equal(resFullAudit.audit?.qemu, "0");
+	assert.equal(resFullAudit.audit?.debuggable, "0");
+	assert.equal(resFullAudit.audit?.battery_ac, "false");
+	assert.equal(resFullAudit.audit?.battery_usb, "false");
+	assert.equal(resFullAudit.audit?.battery_level, "82");
+	assert.match(resFullAudit.summary, /display=CPH2583_15\.0\.0\.406\(EX01\) mcc=310410/);
 
 	const errVm = fakeVm(() => new Error("guest down"));
 	const resErrApply = await applyAntidetect(errVm.vm, sampleProfile());
