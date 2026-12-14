@@ -53,14 +53,17 @@ test("android.ts wires fleet-sync messages without breaking existing hooks", () 
 	for (const token of [
 		"isTrustedFleetOrigin",
 		"parseSyncMessage",
+		"wasmdroid:ready",
 		"wasmdroid:sync-role",
 		"wasmdroid:sync-apply",
 		"wasmdroid:sync-event",
 		"wasmdroid:sync-exec",
 		"wasmdroid:sync-exec-result",
+		"lift(undefined, false)",
 	]) {
 		assert.ok(src.includes(token), `android.ts missing ${token}`);
 	}
+	assert.equal(src.includes('emitSync({ kind: "action", action: "releaseAll" })'), false);
 });
 
 test("isTrustedFleetOrigin allows same-port loopback and *.localhost subdomains only", () => {

@@ -5,6 +5,8 @@ import type { KernelHandle } from "../../js/core/instance.ts";
 import { execWithin } from "./android-manifest.ts";
 
 const EXEC_MS = 15000;
+const CHUNK_BYTES = 262144;
+export const RESETPROP_GUEST_PATH = "/data/local/tmp/resetprop";
 
 export interface AntidetectProfile {
 	enabled: boolean;
@@ -238,30 +240,59 @@ export function buildAntidetectScript(profile: AntidetectProfile, timezone?: str
 		["ro.product.name", p.product],
 		["ro.product.board", p.board],
 		["ro.hardware", p.hardware],
+		["ro.boot.hardware", p.hardware],
+		["ro.build.product", p.device],
 		["ro.build.fingerprint", p.buildFingerprint],
+		["ro.bootimage.build.fingerprint", p.buildFingerprint],
 		["ro.build.id", p.buildId],
 		["ro.build.display.id", p.buildDisplay],
 		["ro.build.version.security_patch", p.securityPatch],
 		["ro.serialno", p.serialno],
 		["ro.boot.serialno", p.serialno],
 		["ro.hardware.egl", p.glVendor],
+		["ro.system.build.id", p.buildId],
+		["ro.vendor.build.id", p.buildId],
+		["ro.product.build.id", p.buildId],
 	];
+	for (const part of ["system", "vendor", "product", "odm", "system_ext"]) {
+		resetProps.push(
+			[`ro.product.${part}.brand`, p.brand],
+			[`ro.product.${part}.manufacturer`, p.manufacturer],
+			[`ro.product.${part}.model`, p.model],
+			[`ro.product.${part}.device`, p.device],
+			[`ro.product.${part}.name`, p.product],
+			[`ro.${part}.build.fingerprint`, p.buildFingerprint],
+		);
+	}
 	if (p.hideRootEmu) {
 		resetProps.push(
 			["ro.debuggable", "0"],
 			["ro.secure", "1"],
 			["ro.build.type", "user"],
+			["ro.system.build.type", "user"],
+			["ro.vendor.build.type", "user"],
+			["ro.product.build.type", "user"],
 			["ro.build.tags", "release-keys"],
+			["ro.system.build.tags", "release-keys"],
+			["ro.vendor.build.tags", "release-keys"],
+			["ro.product.build.tags", "release-keys"],
 			["ro.boot.verifiedbootstate", "green"],
+			["ro.boot.flash.locked", "1"],
+			["ro.boot.vbmeta.device_state", "locked"],
 			["ro.kernel.qemu", "0"],
 			["ro.boot.qemu", "0"],
 		);
+		if (p.product) resetProps.push(["ro.build.flavor", `${p.product}-user`]);
 	}
 	const resetBody = resetProps
 		.filter(([, val]) => val.length > 0)
-		.map(([key, val]) => `  resetprop ${key} ${shQuote(val)} || true`);
+		.map(([key, val]) => `  "$RP" -n ${key} ${shQuote(val)} >/dev/null 2>&1 || "$RP" ${key} ${shQuote(val)} >/dev/null 2>&1 || true`);
+	lines.push(
+		'RP="$(command -v resetprop 2>/dev/null || true)"',
+		`if [ -z "$RP" ] && [ -x ${RESETPROP_GUEST_PATH} ]; then RP=${RESETPROP_GUEST_PATH}; fi`,
+	);
 	if (resetBody.length > 0) {
-		lines.push("if command -v resetprop >/dev/null 2>&1; then", ...resetBody, "fi");
+		lines.push('if [ -n "$RP" ]; then', ...resetBody, "fi");
 	}
 
 	lines.push(
@@ -275,10 +306,74 @@ export function buildAntidetectScript(profile: AntidetectProfile, timezone?: str
 	lines.push(
 		"mkdir -p /data/local/tmp 2>/dev/null || true",
 		`printf '%s\\n' '${persistedJson}' > /data/local/tmp/antidetect.json 2>/dev/null && chmod 644 /data/local/tmp/antidetect.json 2>/dev/null || true`,
-		`printf 'antidetect applied: preset=%s model=%s aid=%s carrier=%s host=%s\\n' ${shQuote(p.preset || "-")} ${shQuote(p.model || "-")} ${shQuote(p.androidId || "-")} ${shQuote(p.carrier || "-")} ${shQuote(p.hostname || "-")}`,
+		`printf 'antidetect applied: preset=%s model=%s aid=%s carrier=%s host=%s resetprop=%s\\n' ${shQuote(p.preset || "-")} ${shQuote(p.model || "-")} ${shQuote(p.androidId || "-")} ${shQuote(p.carrier || "-")} ${shQuote(p.hostname || "-")} "\${RP:-MISSING}"`,
 	);
 
 	return lines.join("\n");
+}
+
+async function readStreamText(stream: ReadableStream<Uint8Array>): Promise<string> {
+	const reader = stream.getReader();
+	const dec = new TextDecoder();
+	let out = "";
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return out + dec.decode();
+		out += dec.decode(value, { stream: true });
+	}
+}
+
+/** Ensures `resetprop` exists inside the guest (fetching from `/api/antidetect/resetprop` when absent). Never rejects. */
+export async function ensureGuestResetprop(
+	vm: KernelHandle,
+	opts: { baseUrl?: string; fetchImpl?: typeof fetch } = {},
+): Promise<{ ok: boolean; path?: string; error?: string }> {
+	try {
+		const probe = await execWithin(vm, 5000, "sh", [
+			"-c",
+			`if command -v resetprop >/dev/null 2>&1; then command -v resetprop; elif [ -x ${RESETPROP_GUEST_PATH} ]; then echo ${RESETPROP_GUEST_PATH}; fi`,
+		]);
+		const existing = probe.exitCode === 0 ? probe.stdout.trim() : "";
+		if (existing) return { ok: true, path: existing };
+
+		const base = (opts.baseUrl ?? (typeof location !== "undefined" ? location.origin : "")).replace(/\/+$/, "");
+		if (!base && !opts.fetchImpl) {
+			return { ok: false, error: "resetprop endpoint unavailable" };
+		}
+		const fetchFn = opts.fetchImpl ?? fetch;
+		const res = await fetchFn(`${base}/api/antidetect/resetprop`, { cache: "force-cache" });
+		if (!res.ok) {
+			return { ok: false, error: `resetprop fetch failed (HTTP ${res.status})` };
+		}
+		const bytes = new Uint8Array(await res.arrayBuffer());
+		if (bytes.byteLength < 64 || bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46 || bytes[4] !== 2) {
+			return { ok: false, error: "invalid resetprop ELF binary" };
+		}
+		const proc = await vm.spawn(
+			"sh",
+			["-c", `mkdir -p /data/local/tmp && cat > ${RESETPROP_GUEST_PATH}.part && chmod 755 ${RESETPROP_GUEST_PATH}.part && mv ${RESETPROP_GUEST_PATH}.part ${RESETPROP_GUEST_PATH}`],
+			{ pty: false },
+		);
+		const outP = readStreamText(proc.stdout);
+		const errP = readStreamText(proc.stderr);
+		const writer = proc.stdin.getWriter();
+		try {
+			for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_BYTES) {
+				await writer.write(bytes.subarray(offset, Math.min(bytes.byteLength, offset + CHUNK_BYTES)));
+			}
+			await writer.close();
+		} catch (err) {
+			await writer.abort().catch(() => {});
+			return { ok: false, error: `resetprop stream failed: ${(err as Error)?.message ?? err}` };
+		}
+		const [stdout, stderr, end] = await Promise.all([outP, errP, proc.ended]);
+		if (end.type !== "exit" || end.code !== 0) {
+			return { ok: false, error: `${stdout} ${stderr}`.trim() || `exit ${end.type === "exit" ? end.code : "signal"}` };
+		}
+		return { ok: true, path: RESETPROP_GUEST_PATH };
+	} catch (err) {
+		return { ok: false, error: (err as Error)?.message ?? String(err) };
+	}
 }
 
 /** Read-only `sh -c` audit snippet reading live guest identity settings, props, and persisted profile. */
@@ -286,6 +381,9 @@ export const ANTIDETECT_AUDIT_CMD = [
 	`printf 'android_id=%s\\n' "$(settings get secure android_id 2>/dev/null)"`,
 	`printf 'model=%s\\n' "$(getprop ro.product.model 2>/dev/null)"`,
 	`printf 'brand=%s\\n' "$(getprop ro.product.brand 2>/dev/null)"`,
+	`printf 'hardware=%s\\n' "$(getprop ro.hardware 2>/dev/null)"`,
+	`printf 'tags=%s\\n' "$(getprop ro.build.tags 2>/dev/null)"`,
+	`printf 'fingerprint=%s\\n' "$(getprop ro.build.fingerprint 2>/dev/null)"`,
 	`printf 'timezone=%s\\n' "$(getprop persist.sys.timezone 2>/dev/null)"`,
 	`printf 'locale=%s\\n' "$(getprop persist.sys.locale 2>/dev/null)"`,
 	`printf 'carrier=%s\\n' "$(getprop gsm.sim.operator.alpha 2>/dev/null)"`,
@@ -293,6 +391,7 @@ export const ANTIDETECT_AUDIT_CMD = [
 	`printf 'preset=%s\\n' "$(getprop persist.sys.antidetect.preset 2>/dev/null)"`,
 	`printf 'imei=%s\\n' "$(getprop persist.sys.antidetect.imei 2>/dev/null)"`,
 	`printf 'adb_enabled=%s\\n' "$(settings get global adb_enabled 2>/dev/null)"`,
+	`printf 'resetprop=%s\\n' "$(command -v resetprop 2>/dev/null || ([ -x ${RESETPROP_GUEST_PATH} ] && echo ${RESETPROP_GUEST_PATH}) || echo MISSING)"`,
 	`if [ -r /data/local/tmp/antidetect.json ]; then printf 'antidetect_json=%s\\n' "$(tr -d '\\n\\r' </data/local/tmp/antidetect.json 2>/dev/null)"; else printf 'antidetect_json=\\n'; fi`,
 ].join("\n");
 
@@ -309,10 +408,18 @@ function parseAuditStdout(stdout: string): Record<string, string> {
 }
 
 /** Applies an `AntidetectProfile` inside the guest via `vm.exec("sh", ["-c", ...])`. Never rejects. */
-export async function applyAntidetect(vm: KernelHandle, profile: AntidetectProfile, timezone?: string): Promise<AntidetectResult> {
+export async function applyAntidetect(
+	vm: KernelHandle,
+	profile: AntidetectProfile,
+	timezone?: string,
+	opts: { baseUrl?: string; fetchImpl?: typeof fetch } = {},
+): Promise<AntidetectResult> {
 	if (!profile.enabled) return { ok: true, summary: "antidetect disabled (skipped)" };
 	const script = buildAntidetectScript(profile, timezone);
 	if (!script) return { ok: false, summary: "antidetect skipped: empty script" };
+	if (opts.baseUrl || opts.fetchImpl || (typeof location !== "undefined" && location.origin)) {
+		await ensureGuestResetprop(vm, opts).catch(() => {});
+	}
 	try {
 		const r = await execWithin(vm, EXEC_MS, "sh", ["-c", script]);
 		if (r.exitCode !== 0) {
@@ -338,7 +445,7 @@ export async function auditAntidetect(vm: KernelHandle): Promise<AntidetectResul
 			return { ok: false, summary: `audit failed (${msg})` };
 		}
 		const audit = parseAuditStdout(r.stdout);
-		const summary = `model=${audit.model || "-"} brand=${audit.brand || "-"} aid=${audit.android_id || "-"} tz=${audit.timezone || "-"} loc=${audit.locale || "-"} carrier=${audit.carrier || "-"} host=${audit.hostname || "-"}`;
+		const summary = `model=${audit.model || "-"} brand=${audit.brand || "-"} hw=${audit.hardware || "-"} tags=${audit.tags || "-"} resetprop=${audit.resetprop || "-"} aid=${audit.android_id || "-"} tz=${audit.timezone || "-"} loc=${audit.locale || "-"} carrier=${audit.carrier || "-"} host=${audit.hostname || "-"}`;
 		return { ok: true, summary, audit };
 	} catch (e) {
 		return { ok: false, summary: `audit failed: ${(e as Error)?.message ?? e}` };

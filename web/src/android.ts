@@ -204,6 +204,8 @@ let presentVm: WorkerKernel | null = null;
 let syncEmit = false;
 let fleetParentOrigin = (() => {
 	try {
+		const pOrigin = q.get("parent")?.trim();
+		if (pOrigin && isTrustedFleetOrigin(pOrigin, location.origin)) return pOrigin;
 		if (document.referrer) {
 			const refOrigin = new URL(document.referrer).origin;
 			if (isTrustedFleetOrigin(refOrigin, location.origin)) return refOrigin;
@@ -376,6 +378,9 @@ window.addEventListener("message", (e) => {
 	else if (msg.type === "wasmdroid:antidetect-apply") void applyAntidetectMessage(msg);
 	else if (msg.type === "wasmdroid:starter-apps-install") void installStarterAppsMessage(msg);
 });
+if (typeof window !== "undefined" && window.parent && window.parent !== window) {
+	window.parent.postMessage({ type: "wasmdroid:ready", source: deviceId ?? "" }, fleetParentOrigin);
+}
 document.addEventListener("visibilitychange", () => applyPresentMode());
 /** This page's URL: a restore link's manifest and its files must be on its origin (manifestUrlOf, planOf). */
 const PAGE = new URL(location.href);
@@ -2804,13 +2809,13 @@ function inputs(vm: KernelHandle) {
 		const r = canvas.getBoundingClientRect();
 		return { x: (e.clientX - r.left - canvas.clientLeft) / Math.max(1, canvas.clientWidth), y: (e.clientY - r.top - canvas.clientTop) / Math.max(1, canvas.clientHeight) };
 	};
-	const lift = (e?: PointerEvent) => {
+	const lift = (e?: PointerEvent, sync = true) => {
 		if (e && e.pointerId !== active) return;
 		const had = active !== null;
 		active = null;
 		const ev: TouchInput = { kind: "cancel", x: 0, y: 0 };
 		touch.input(ev);
-		if (had) emitSync({ kind: "touch", input: ev });
+		if (had && sync) emitSync({ kind: "touch", input: ev });
 	};
 	canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 	canvas.addEventListener("pointerdown", (e) => {
@@ -2844,8 +2849,8 @@ function inputs(vm: KernelHandle) {
 		touch.input(ev);
 		emitSync({ kind: "touch", input: ev });
 	});
-	canvas.addEventListener("pointercancel", lift);
-	canvas.addEventListener("lostpointercapture", lift);
+	canvas.addEventListener("pointercancel", (e) => lift(e));
+	canvas.addEventListener("lostpointercapture", (e) => lift(e));
 	// A drag that starts on the screen selects no text beside it.
 	document.addEventListener("selectstart", (e) => { if (active !== null) e.preventDefault(); });
 	canvas.addEventListener("wheel", (e) => {
@@ -2881,9 +2886,8 @@ function inputs(vm: KernelHandle) {
 	// A key or button held when the window loses focus (another app, a screenshot shortcut) gets no keyup here:
 	// release everything held, else Android keeps Meta or Shift down and later letters become shortcuts.
 	const releaseAll = () => {
-		lift();
+		lift(undefined, false);
 		vm.evdev?.releaseAll();
-		emitSync({ kind: "action", action: "releaseAll" });
 	};
 	window.addEventListener("blur", releaseAll);
 	document.addEventListener("visibilitychange", () => {

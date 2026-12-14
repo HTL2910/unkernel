@@ -10,7 +10,9 @@ import {
 	applyAntidetect,
 	auditAntidetect,
 	buildAntidetectScript,
+	ensureGuestResetprop,
 	parseAntidetectProfile,
+	RESETPROP_GUEST_PATH,
 	type AntidetectProfile,
 } from "../src/android-antidetect.ts";
 import { parseSyncMessage } from "../src/fleet-sync.ts";
@@ -110,12 +112,17 @@ test("buildAntidetectScript emits settings, setprop, resetprop guard, battery, a
 	assert.ok(script.includes("setprop init.svc.adbd 'stopped' || true"));
 	assert.ok(script.includes("setprop sys.oem_unlock_allowed '0' || true"));
 
-	assert.ok(script.includes("if command -v resetprop >/dev/null 2>&1; then"));
-	assert.ok(script.includes("resetprop ro.product.model 'Pixel 9 Pro' || true"));
-	assert.ok(script.includes("resetprop ro.build.fingerprint 'google/caiman/caiman:15/AP4A.250205.002/12824020:user/release-keys' || true"));
-	assert.ok(script.includes("resetprop ro.debuggable '0' || true"));
-	assert.ok(script.includes("resetprop ro.kernel.qemu '0' || true"));
-	assert.ok(script.includes("resetprop ro.boot.qemu '0' || true"));
+	assert.ok(script.includes('RP="$(command -v resetprop 2>/dev/null || true)"'));
+	assert.ok(script.includes(`if [ -z "$RP" ] && [ -x ${RESETPROP_GUEST_PATH} ]; then RP=${RESETPROP_GUEST_PATH}; fi`));
+	assert.ok(script.includes('"$RP" -n ro.product.model \'Pixel 9 Pro\''));
+	assert.ok(script.includes('"$RP" -n ro.product.system.model \'Pixel 9 Pro\''));
+	assert.ok(script.includes('"$RP" -n ro.system.build.fingerprint \'google/caiman/caiman:15/AP4A.250205.002/12824020:user/release-keys\''));
+	assert.ok(script.includes('"$RP" -n ro.build.fingerprint \'google/caiman/caiman:15/AP4A.250205.002/12824020:user/release-keys\''));
+	assert.ok(script.includes('"$RP" -n ro.system.build.tags \'release-keys\''));
+	assert.ok(script.includes('"$RP" -n ro.build.flavor \'caiman-user\''));
+	assert.ok(script.includes('"$RP" -n ro.debuggable \'0\''));
+	assert.ok(script.includes('"$RP" -n ro.kernel.qemu \'0\''));
+	assert.ok(script.includes('"$RP" -n ro.boot.qemu \'0\''));
 	assert.ok(script.includes("dumpsys battery set level 82"));
 	assert.ok(script.includes("dumpsys battery set temp 295"));
 	assert.ok(script.includes("/data/local/tmp/antidetect.json"));
@@ -127,7 +134,7 @@ test("buildAntidetectScript emits settings, setprop, resetprop guard, battery, a
 test("buildAntidetectScript respects hideRootEmu=false toggle", () => {
 	const script = buildAntidetectScript(sampleProfile({ hideRootEmu: false }));
 	assert.ok(script.includes("settings put secure android_id '0123456789abcdef' || true"));
-	assert.ok(script.includes("resetprop ro.product.model 'Pixel 9 Pro' || true"));
+	assert.ok(script.includes('"$RP" -n ro.product.model \'Pixel 9 Pro\''));
 	assert.equal(script.includes("adb_enabled"), false);
 	assert.equal(script.includes("development_settings_enabled"), false);
 	assert.equal(script.includes("init.svc.adbd"), false);
@@ -228,6 +235,68 @@ test("parseSyncMessage validates wasmdroid:antidetect-apply and wasmdroid:antide
 	);
 	assert.equal(parseSyncMessage({ type: "wasmdroid:antidetect-result", source: "phone1", ok: "yes", summary: "x" }), null);
 	assert.equal(parseSyncMessage({ type: "wasmdroid:antidetect-result", source: "phone1", ok: true, summary: "x", audit: { a: 1 } }), null);
+});
+
+test("ensureGuestResetprop streams valid ARM64 ELF to /data/local/tmp/resetprop and skips invalid or existing binaries", async () => {
+	const elf = new Uint8Array(64);
+	elf.set([0x7f, 0x45, 0x4c, 0x46, 2], 0);
+	elf[18] = 183;
+
+	let hasResetprop = false;
+	const spawnedChunks: Uint8Array[] = [];
+	const execCommands: string[] = [];
+	const vm = {
+		exec(_file: string, args: string[]) {
+			const cmd = args[1] ?? "";
+			execCommands.push(cmd);
+			if (cmd.includes("elif [ -x /data/local/tmp/resetprop ]")) {
+				return Promise.resolve({ stdout: hasResetprop ? `${RESETPROP_GUEST_PATH}\n` : "", stderr: "", exitCode: 0, signal: null });
+			}
+			return Promise.resolve({ stdout: `antidetect applied: preset=pixel-9-pro model=Pixel 9 Pro resetprop=${hasResetprop ? RESETPROP_GUEST_PATH : "MISSING"}\n`, stderr: "", exitCode: 0, signal: null });
+		},
+		async spawn(_file: string, args: string[]) {
+			assert.ok((args[1] ?? "").includes(RESETPROP_GUEST_PATH));
+			const enc = new TextEncoder();
+			const emptyStream = (text: string) => new ReadableStream<Uint8Array>({
+				start(ctrl) { ctrl.enqueue(enc.encode(text)); ctrl.close(); },
+			});
+			const stdin = new WritableStream<Uint8Array>({
+				write(chunk) { spawnedChunks.push(chunk); },
+				close() { hasResetprop = true; },
+			});
+			return {
+				stdin,
+				stdout: emptyStream(""),
+				stderr: emptyStream(""),
+				ended: Promise.resolve({ type: "exit" as const, code: 0 }),
+			};
+		},
+	} as unknown as KernelHandle;
+
+	let fetchCount = 0;
+	const okFetch = (async () => {
+		fetchCount++;
+		return new Response(elf, { status: 200 });
+	}) as unknown as typeof fetch;
+
+	const res1 = await applyAntidetect(vm, sampleProfile(), "America/New_York", { baseUrl: "http://phone1.localhost:8497", fetchImpl: okFetch });
+	assert.equal(res1.ok, true);
+	assert.equal(fetchCount, 1);
+	assert.equal(spawnedChunks.length, 1);
+	assert.match(res1.summary, /resetprop=\/data\/local\/tmp\/resetprop/);
+
+	// Already installed -> second call skips fetch/spawn completely.
+	const res2 = await ensureGuestResetprop(vm, { baseUrl: "http://phone1.localhost:8497", fetchImpl: okFetch });
+	assert.equal(res2.ok, true);
+	assert.equal(res2.path, RESETPROP_GUEST_PATH);
+	assert.equal(fetchCount, 1);
+
+	// Non-ELF response is rejected cleanly when binary is missing.
+	hasResetprop = false;
+	const badFetch = (async () => new Response("not-an-elf", { status: 200 })) as unknown as typeof fetch;
+	const badRes = await ensureGuestResetprop(vm, { baseUrl: "http://phone1.localhost:8497", fetchImpl: badFetch });
+	assert.equal(badRes.ok, false);
+	assert.match(badRes.error ?? "", /invalid resetprop ELF/);
 });
 
 test("android.ts wires antidetect fetch, tweak(), and postMessage handlers while preserving existing hooks", () => {
