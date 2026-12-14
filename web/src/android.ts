@@ -282,29 +282,29 @@ async function fetchDeviceAntidetect(force = false): Promise<FetchedAntidetect |
 	return p;
 }
 if (canFetchLocalAntidetect()) void fetchDeviceAntidetect();
+function postAntidetectResult(id: string | undefined, ok: boolean, summary: string, audit?: Record<string, string>) {
+	if (typeof window !== "undefined" && window.parent && window.parent !== window) {
+		window.parent.postMessage(
+			{
+				type: "wasmdroid:antidetect-result",
+				...(id ? { id } : {}),
+				source: deviceId ?? "",
+				ok,
+				summary,
+				...(audit ? { audit } : {}),
+			},
+			fleetParentOrigin,
+		);
+	}
+}
 async function applyAntidetectMessage(msg: Extract<FleetSyncMessage, { type: "wasmdroid:antidetect-apply" }>) {
 	const vm = inputVm;
-	const reply = (ok: boolean, summary: string, audit?: Record<string, string>) => {
-		if (typeof window !== "undefined" && window.parent && window.parent !== window) {
-			window.parent.postMessage(
-				{
-					type: "wasmdroid:antidetect-result",
-					...(msg.id ? { id: msg.id } : {}),
-					source: deviceId ?? "",
-					ok,
-					summary,
-					...(audit ? { audit } : {}),
-				},
-				fleetParentOrigin,
-			);
-		}
-	};
-	if (!vm) return reply(false, "machine not ready");
+	if (!vm) return postAntidetectResult(msg.id, false, "machine not ready");
 	let profile: AntidetectProfile | undefined = msg.antidetect;
 	let fetchedTz = "";
 	if (!profile) {
 		const fetched = await fetchDeviceAntidetect(true);
-		if (!fetched) return reply(false, "antidetect profile unavailable");
+		if (!fetched) return postAntidetectResult(msg.id, false, "antidetect profile unavailable");
 		profile = fetched.profile;
 		fetchedTz = fetched.timezone;
 	} else {
@@ -314,7 +314,13 @@ async function applyAntidetectMessage(msg: Extract<FleetSyncMessage, { type: "wa
 	const res = await applyAntidetect(vm, profile, tz);
 	log(`[host] android: antidetect: ${res.summary}`);
 	const auditRes = res.ok ? await auditAntidetect(vm) : null;
-	reply(res.ok, res.summary, auditRes?.ok ? auditRes.audit : res.audit);
+	postAntidetectResult(msg.id, res.ok, res.summary, auditRes?.ok ? auditRes.audit : res.audit);
+}
+async function auditAntidetectMessage(msg: Extract<FleetSyncMessage, { type: "wasmdroid:antidetect-audit" }>) {
+	const vm = inputVm;
+	if (!vm) return postAntidetectResult(msg.id, false, "machine not ready");
+	const res = await auditAntidetect(vm);
+	postAntidetectResult(msg.id, res.ok, res.summary, res.audit);
 }
 let starterAppsRunning = false;
 async function runStarterApps(vm: KernelHandle, files?: string[]): Promise<StarterAppsResult> {
@@ -376,6 +382,7 @@ window.addEventListener("message", (e) => {
 	else if (msg.type === "wasmdroid:sync-apply") applySyncEvent(msg.event);
 	else if (msg.type === "wasmdroid:sync-exec") execSyncCommand(msg.id, msg.text, msg.shell);
 	else if (msg.type === "wasmdroid:antidetect-apply") void applyAntidetectMessage(msg);
+	else if (msg.type === "wasmdroid:antidetect-audit") void auditAntidetectMessage(msg);
 	else if (msg.type === "wasmdroid:starter-apps-install") void installStarterAppsMessage(msg);
 });
 if (typeof window !== "undefined" && window.parent && window.parent !== window) {

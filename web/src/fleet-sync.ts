@@ -16,6 +16,7 @@ export type FleetSyncMessage =
 	| { type: "wasmdroid:sync-event"; source: string; event: SyncEvent }
 	| { type: "wasmdroid:sync-exec-result"; id?: string; source: string; ok: boolean; stdout: string; stderr: string }
 	| { type: "wasmdroid:antidetect-apply"; id?: string; antidetect?: AntidetectProfile; timezone?: string }
+	| { type: "wasmdroid:antidetect-audit"; id?: string }
 	| { type: "wasmdroid:antidetect-result"; id?: string; source: string; ok: boolean; summary: string; audit?: Record<string, string> }
 	| { type: "wasmdroid:starter-apps-install"; id?: string; files?: string[] }
 	| { type: "wasmdroid:starter-apps-result"; id?: string; source: string; ok: boolean; summary: string; installed?: string[]; skipped?: string[]; failed?: string[] };
@@ -94,6 +95,11 @@ export function parseSyncMessage(raw: unknown): FleetSyncMessage | null {
 				...(antidetect ? { antidetect } : {}),
 				...(timezone ? { timezone } : {}),
 			};
+		}
+		case "wasmdroid:antidetect-audit": {
+			if (m.id !== undefined && typeof m.id !== "string") return null;
+			const id = typeof m.id === "string" ? m.id.trim() : "";
+			return { type: "wasmdroid:antidetect-audit", ...(id ? { id } : {}) };
 		}
 		case "wasmdroid:antidetect-result": {
 			if (typeof m.source !== "string" || typeof m.ok !== "boolean" || typeof m.summary !== "string") return null;

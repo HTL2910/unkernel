@@ -41,6 +41,17 @@ test("parseSyncMessage validates fleet sync messages", () => {
 		shell: "getprop ro.product.model",
 	});
 	assert.equal(parseSyncMessage({ type: "wasmdroid:sync-exec", text: "" }), null);
+	assert.deepEqual(parseSyncMessage({ type: "wasmdroid:antidetect-audit", id: "aud-1" }), {
+		type: "wasmdroid:antidetect-audit",
+		id: "aud-1",
+	});
+	assert.deepEqual(parseSyncMessage({ type: "wasmdroid:antidetect-audit" }), {
+		type: "wasmdroid:antidetect-audit",
+	});
+	assert.deepEqual(parseSyncMessage({ type: "wasmdroid:antidetect-audit", id: "" }), {
+		type: "wasmdroid:antidetect-audit",
+	});
+	assert.equal(parseSyncMessage({ type: "wasmdroid:antidetect-audit", id: 123 }), null);
 	assert.equal(parseSyncMessage({ type: "wasmdroid:unknown" }), null);
 });
 
@@ -59,6 +70,7 @@ test("android.ts wires fleet-sync messages without breaking existing hooks", () 
 		"wasmdroid:sync-event",
 		"wasmdroid:sync-exec",
 		"wasmdroid:sync-exec-result",
+		"wasmdroid:antidetect-audit",
 		"lift(undefined, false)",
 	]) {
 		assert.ok(src.includes(token), `android.ts missing ${token}`);
