@@ -310,7 +310,7 @@ async function applyAntidetectMessage(msg: Extract<FleetSyncMessage, { type: "wa
 	} else {
 		cachedAntidetect = { profile, timezone: msg.timezone ?? (cachedAntidetect?.timezone ?? "") };
 	}
-	const tz = msg.timezone ?? (tzParam || fetchedTz || cachedAntidetect?.timezone || undefined);
+	const tz = msg.timezone ?? (fetchedTz || cachedAntidetect?.timezone || tzParam || undefined);
 	const res = await applyAntidetect(vm, profile, tz);
 	log(`[host] android: antidetect: ${res.summary}`);
 	const auditRes = res.ok ? await auditAntidetect(vm) : null;
@@ -761,7 +761,7 @@ function tweak(vm: KernelHandle) {
 	if (canFetchLocalAntidetect()) {
 		void (cachedAntidetect ? Promise.resolve(cachedAntidetect) : fetchDeviceAntidetect()).then(async (entry) => {
 			if (!entry) return;
-			const r = await applyAntidetect(vm, entry.profile, tzParam || entry.timezone);
+			const r = await applyAntidetect(vm, entry.profile, entry.timezone || tzParam);
 			log(`[host] android: antidetect: ${r.summary}`);
 		});
 	}

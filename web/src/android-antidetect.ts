@@ -4,9 +4,10 @@
 import type { KernelHandle } from "../../js/core/instance.ts";
 import { execWithin } from "./android-manifest.ts";
 
-const EXEC_MS = 15000;
+const EXEC_MS = 45000;
 const CHUNK_BYTES = 262144;
 export const RESETPROP_GUEST_PATH = "/data/local/tmp/resetprop";
+const RESETPROP_FILE_PATH = "/data/local/tmp/antidetect.prop";
 
 export interface AntidetectProfile {
 	enabled: boolean;
@@ -290,15 +291,26 @@ export function buildAntidetectScript(profile: AntidetectProfile, timezone?: str
 		);
 		if (p.product) resetProps.push(["ro.build.flavor", `${p.product}-user`]);
 	}
-	const resetBody = resetProps
-		.filter(([, val]) => val.length > 0)
-		.map(([key, val]) => `  "$RP" -n ${key} ${shQuote(val)} >/dev/null 2>&1 || "$RP" ${key} ${shQuote(val)} >/dev/null 2>&1 || true`);
+	const validResetProps = resetProps.filter(([, val]) => val.length > 0 && !/[\r\n]/.test(val));
+	const resetBody = validResetProps
+		.map(([key, val]) => `    "$RP" -n ${key} ${shQuote(val)} >/dev/null 2>&1 || "$RP" ${key} ${shQuote(val)} >/dev/null 2>&1 || true`);
 	lines.push(
+		"mkdir -p /data/local/tmp 2>/dev/null || true",
 		'RP="$(command -v resetprop 2>/dev/null || true)"',
 		`if [ -z "$RP" ] && [ -x ${RESETPROP_GUEST_PATH} ]; then RP=${RESETPROP_GUEST_PATH}; fi`,
 	);
-	if (resetBody.length > 0) {
-		lines.push('if [ -n "$RP" ]; then', ...resetBody, "fi");
+	if (validResetProps.length > 0) {
+		const propLines = validResetProps.map(([key, val]) => `${key}=${val}`);
+		lines.push(
+			`cat <<'__WD_PROPS__' > ${RESETPROP_FILE_PATH} 2>/dev/null || true`,
+			...propLines,
+			"__WD_PROPS__",
+			'if [ -n "$RP" ]; then',
+			`  if ! "$RP" -n --file ${RESETPROP_FILE_PATH} >/dev/null 2>&1 && ! "$RP" --file ${RESETPROP_FILE_PATH} >/dev/null 2>&1; then`,
+			...resetBody,
+			"  fi",
+			"fi",
+		);
 	}
 
 	lines.push(

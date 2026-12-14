@@ -387,7 +387,13 @@ test("android.ts wires antidetect fetch, tweak(), and postMessage handlers while
 		"/api/devices/${encodeURIComponent(deviceId)}/antidetect",
 		"[host] android: antidetect:",
 		"scales: () => setScales(vm)",
+		"fetchedTz || cachedAntidetect?.timezone || tzParam",
+		"entry.timezone || tzParam",
 	]) {
 		assert.ok(src.includes(token), `android.ts missing ${token}`);
 	}
+	const script = buildAntidetectScript(sampleProfile(), "Asia/Ho_Chi_Minh");
+	assert.ok(script.includes("/data/local/tmp/antidetect.prop"));
+	assert.ok(script.includes('"$RP" -n --file /data/local/tmp/antidetect.prop'));
+	assert.ok(script.includes("ro.build.tags=release-keys"));
 });
